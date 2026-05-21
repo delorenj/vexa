@@ -7,6 +7,12 @@ import { withBasePath } from "@/lib/base-path";
 
 export type WebhookDeliveryStatus = "delivered" | "retrying" | "failed";
 
+export type WebhookEventType =
+  | "meeting.completed"
+  | "meeting.started"
+  | "bot.failed"
+  | "meeting.status_change";
+
 export interface WebhookDelivery {
   id: string;
   event: string;
@@ -73,7 +79,17 @@ interface WebhookState {
   fetchMeetingDeliveries: (meetingId: string) => Promise<void>;
   fetchConfig: () => Promise<void>;
   saveConfig: (config: Partial<WebhookConfig>) => Promise<void>;
-  testWebhook: (url: string) => Promise<{ success: boolean; status?: number; time_ms?: number; error?: string }>;
+  testWebhook: (
+    url: string,
+    eventType?: WebhookEventType
+  ) => Promise<{
+    success: boolean;
+    status?: number;
+    time_ms?: number;
+    error?: string;
+    event_type?: string;
+    used_real_meeting?: boolean;
+  }>;
   rotateSecret: () => Promise<string>;
   setStatusFilter: (filter: WebhookDeliveryStatus | "all") => void;
   setTimeRange: (range: "24h" | "7d" | "30d") => void;
@@ -186,12 +202,16 @@ export const useWebhookStore = create<WebhookState>((set, get) => ({
     }
   },
 
-  testWebhook: async (url: string) => {
+  testWebhook: async (url: string, eventType?: WebhookEventType) => {
     const { userId } = get();
     const response = await fetch(withBasePath("/api/webhooks/test"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, userId }),
+      body: JSON.stringify({
+        url,
+        userId,
+        event_type: eventType || "meeting.completed",
+      }),
     });
     return response.json();
   },

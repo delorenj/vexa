@@ -165,14 +165,28 @@ export async function POST(req: NextRequest) {
         ? userResult.data.data
         : {};
 
+    const existingGoogleCalendar =
+      existingData && typeof (existingData as Record<string, unknown>).google_calendar === "object"
+        ? ((existingData as Record<string, unknown>).google_calendar as Record<string, unknown>)
+        : {};
+    const existingPrefs =
+      existingGoogleCalendar.preferences && typeof existingGoogleCalendar.preferences === "object"
+        ? (existingGoogleCalendar.preferences as Record<string, unknown>)
+        : {};
     const updatedData: Record<string, unknown> = {
       ...existingData,
       google_calendar: {
+        ...existingGoogleCalendar,
         oauth: {
           access_token: tokens.access_token,
           refresh_token: tokens.refresh_token,
           expires_at: now + tokens.expires_in,
           scope: tokens.scope || "",
+        },
+        preferences: {
+          auto_join: true,
+          lead_time_minutes: 2,
+          ...existingPrefs,
         },
       },
     };

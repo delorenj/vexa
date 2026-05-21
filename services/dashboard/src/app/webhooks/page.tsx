@@ -20,7 +20,11 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { toast } from "sonner";
-import { useWebhookStore, type WebhookDeliveryStatus } from "@/stores/webhook-store";
+import {
+  useWebhookStore,
+  type WebhookDeliveryStatus,
+  type WebhookEventType,
+} from "@/stores/webhook-store";
 import { useAuthStore } from "@/stores/auth-store";
 import { cn } from "@/lib/utils";
 
@@ -99,6 +103,8 @@ export default function WebhooksPage() {
   const [showSecret, setShowSecret] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
   const [isRotating, setIsRotating] = useState(false);
+  const [testEventType, setTestEventType] =
+    useState<WebhookEventType>("meeting.completed");
 
   useEffect(() => {
     if (user?.id) {
@@ -126,10 +132,13 @@ export default function WebhooksPage() {
     if (!webhookUrl) return;
     setIsTesting(true);
     try {
-      const result = await testWebhook(webhookUrl);
+      const result = await testWebhook(webhookUrl, testEventType);
       if (result.success) {
-        toast.success("Webhook test successful", {
-          description: `Status ${result.status} in ${result.time_ms}ms`,
+        const source = result.used_real_meeting
+          ? "real meeting payload"
+          : "synthetic payload";
+        toast.success(`Sent ${testEventType}`, {
+          description: `Status ${result.status} in ${result.time_ms}ms (${source})`,
         });
       } else {
         toast.error("Webhook test failed", { description: result.error });
@@ -209,6 +218,25 @@ export default function WebhooksPage() {
                 onChange={(e) => setWebhookUrl(e.target.value)}
                 className="flex-1 font-mono text-sm"
               />
+              <Select
+                value={testEventType}
+                onValueChange={(v) => setTestEventType(v as WebhookEventType)}
+              >
+                <SelectTrigger className="w-[210px] font-mono text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {WEBHOOK_EVENTS.map((event) => (
+                    <SelectItem
+                      key={event.key}
+                      value={event.key}
+                      className="font-mono text-xs"
+                    >
+                      {event.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
               <Button
                 variant="secondary"
                 onClick={handleTestWebhook}
@@ -221,6 +249,11 @@ export default function WebhooksPage() {
                 )}
               </Button>
             </div>
+            <p className="text-[11px] text-muted-foreground">
+              Test sends a payload matching the production envelope for the
+              selected event. Uses your most recent meeting when available,
+              else a synthetic one flagged <code className="font-mono">test: true</code>.
+            </p>
           </div>
 
           {/* Signing Secret */}

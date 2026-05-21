@@ -89,6 +89,37 @@ export function buildZoomWebClientUrl(meetingUrl: string): string {
 
 const HOST_NOT_STARTED_RETRY_INTERVAL_MS = 15000;
 const HOST_NOT_STARTED_MAX_WAIT_MS = 10 * 60 * 1000; // 10 minutes
+const NAV_RETRY_MAX_ATTEMPTS = 4;
+const NAV_RETRY_BACKOFF_MS = 1500;
+
+async function gotoZoomWithRetry(page: Page, webClientUrl: string): Promise<void> {
+  // Chromium's NetworkChangeNotifier fires ERR_NETWORK_CHANGED when RTNETLINK
+  // events from the Docker bridge (container attach, IPv6 SLAAC, etc.) race
+  // with the navigation. The error is transient — by attempt 2 the network
+  // namespace is settled. See vexa-bot issue: zoom meetings consistently fail
+  // at page.goto while other platforms (Teams, Meet) reuse the same browser
+  // setup and join fine.
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= NAV_RETRY_MAX_ATTEMPTS; attempt++) {
+    try {
+      await page.goto(webClientUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      if (attempt > 1) log(`[Zoom Web] page.goto succeeded on attempt ${attempt}`);
+      return;
+    } catch (err: any) {
+      lastErr = err;
+      const msg = String(err?.message || err);
+      const isTransient = msg.includes('ERR_NETWORK_CHANGED')
+        || msg.includes('ERR_NAME_NOT_RESOLVED')
+        || msg.includes('ERR_INTERNET_DISCONNECTED');
+      if (!isTransient || attempt >= NAV_RETRY_MAX_ATTEMPTS) {
+        throw err;
+      }
+      log(`[Zoom Web] page.goto transient failure (${msg.split('\n')[0]}); attempt ${attempt}/${NAV_RETRY_MAX_ATTEMPTS}, retrying in ${NAV_RETRY_BACKOFF_MS}ms`);
+      await page.waitForTimeout(NAV_RETRY_BACKOFF_MS);
+    }
+  }
+  throw lastErr;
+}
 
 export async function joinZoomWebMeeting(page: Page | null, botConfig: BotConfig): Promise<void> {
   if (!page) throw new Error('[Zoom Web] Page is required for web-based Zoom join');
@@ -101,7 +132,7 @@ export async function joinZoomWebMeeting(page: Page | null, botConfig: BotConfig
   // and body contains "This meeting link is invalid". Poll until the pre-join page appears.
   const startTime = Date.now();
   while (true) {
-    await page.goto(webClientUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await gotoZoomWithRetry(page, webClientUrl);
     await page.waitForTimeout(2000);
 
     const title = await page.title();
