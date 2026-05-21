@@ -25,8 +25,8 @@ logger = logging.getLogger("calendar-service.sync")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 MEETING_API_URL = os.getenv("MEETING_API_URL", "http://meeting-api:8080")
-BOT_API_TOKEN = os.getenv("BOT_API_TOKEN", "")
 DEFAULT_LEAD_TIME_MINUTES = int(os.getenv("DEFAULT_LEAD_TIME_MINUTES", "2"))
+DEFAULT_MAX_CONCURRENT_BOTS = int(os.getenv("DEFAULT_MAX_CONCURRENT_BOTS", "5"))
 
 
 async def sync_user_calendar(user_id: int, db: AsyncSession) -> int:
@@ -151,10 +151,13 @@ async def schedule_upcoming_bots(db: AsyncSession) -> int:
     scheduled = 0
 
     for event in events:
-        # Get user's API key for meeting-api auth
         user_result = await db.execute(select(User).where(User.id == event.user_id))
         user = user_result.scalar_one_or_none()
         if not user:
+            continue
+
+        prefs = ((user.data or {}).get("google_calendar", {}) or {}).get("preferences", {})
+        if prefs.get("auto_join") is False:
             continue
 
         try:
@@ -166,7 +169,11 @@ async def schedule_upcoming_bots(db: AsyncSession) -> int:
                         "native_meeting_id": _extract_native_id(event.meeting_url, event.platform),
                         "bot_name": f"Vexa - {event.title or 'Calendar'}",
                     },
-                    headers={"X-API-Key": BOT_API_TOKEN},
+                    headers={
+                        "X-User-ID": str(event.user_id),
+                        "X-User-Limits": str(DEFAULT_MAX_CONCURRENT_BOTS),
+                        "X-User-Scopes": "bot,tx,browser",
+                    },
                     timeout=30,
                 )
 

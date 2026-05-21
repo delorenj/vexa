@@ -10,11 +10,15 @@ import {
   Check,
   GitBranch,
   RefreshCw,
+  Calendar,
+  Unlink,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import { Badge } from "@/components/ui/badge";
 import {
   Dialog,
   DialogContent,
@@ -500,9 +504,190 @@ export default function ProfilePage() {
         </DialogContent>
       </Dialog>
 
+      {/* Calendar Integration */}
+      <CalendarIntegrationCard userEmail={user?.email || null} />
+
       {/* Git Workspace */}
       <GitWorkspaceCard />
     </div>
+  );
+}
+
+function CalendarIntegrationCard({ userEmail }: { userEmail: string | null }) {
+  const [isLoading, setIsLoading] = useState(true);
+  const [connected, setConnected] = useState(false);
+  const [autoJoin, setAutoJoin] = useState(true);
+  const [leadTime, setLeadTime] = useState(2);
+  const [isConnecting, setIsConnecting] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isDisconnecting, setIsDisconnecting] = useState(false);
+
+  async function loadStatus() {
+    try {
+      const r = await fetch(withBasePath("/api/calendar/integration"), { cache: "no-store" });
+      if (!r.ok) throw new Error(`status ${r.status}`);
+      const data = await r.json();
+      setConnected(Boolean(data.connected));
+      if (data.preferences) {
+        setAutoJoin(Boolean(data.preferences.auto_join));
+        setLeadTime(Number(data.preferences.lead_time_minutes ?? 2));
+      }
+    } catch {
+      setConnected(false);
+    } finally {
+      setIsLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadStatus();
+  }, []);
+
+  async function handleConnect() {
+    if (!userEmail) {
+      toast.error("No user email — please sign in again");
+      return;
+    }
+    setIsConnecting(true);
+    try {
+      const r = await fetch(withBasePath("/api/calendar/oauth/start"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userEmail, returnTo: "/profile" }),
+      });
+      const data = await r.json();
+      if (!r.ok || !data.authUrl) {
+        throw new Error(data.error || "Failed to start OAuth");
+      }
+      window.location.href = data.authUrl;
+    } catch (error) {
+      toast.error("Connect failed", { description: (error as Error).message });
+      setIsConnecting(false);
+    }
+  }
+
+  async function handleSavePreferences(nextAutoJoin: boolean, nextLeadTime: number) {
+    setIsSaving(true);
+    try {
+      const r = await fetch(withBasePath("/api/calendar/integration"), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ auto_join: nextAutoJoin, lead_time_minutes: nextLeadTime }),
+      });
+      if (!r.ok) {
+        const data = await r.json().catch(() => ({}));
+        throw new Error(data.error || `status ${r.status}`);
+      }
+      toast.success("Preferences saved");
+    } catch (error) {
+      toast.error("Save failed", { description: (error as Error).message });
+      await loadStatus();
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
+  async function handleDisconnect() {
+    if (!confirm("Disconnect Google Calendar? Vexa will stop auto-joining your meetings.")) return;
+    setIsDisconnecting(true);
+    try {
+      const r = await fetch(withBasePath("/api/calendar/integration"), { method: "DELETE" });
+      if (!r.ok) {
+        const data = await r.json().catch(() => ({}));
+        throw new Error(data.error || `status ${r.status}`);
+      }
+      setConnected(false);
+      toast.success("Calendar disconnected");
+    } catch (error) {
+      toast.error("Disconnect failed", { description: (error as Error).message });
+    } finally {
+      setIsDisconnecting(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Calendar className="h-5 w-5" />
+          Google Calendar
+          {connected && <Badge variant="secondary" className="ml-1">Connected</Badge>}
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {isLoading ? (
+          <div className="flex items-center justify-center py-4">
+            <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+          </div>
+        ) : !connected ? (
+          <>
+            <p className="text-sm text-muted-foreground">
+              Connect your Google Calendar so Vexa auto-joins your scheduled meetings (Google Meet, Zoom, Teams). Read-only access — Vexa only reads event times and meeting URLs.
+            </p>
+            <Button onClick={handleConnect} disabled={isConnecting || !userEmail}>
+              {isConnecting ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Calendar className="h-4 w-4 mr-2" />}
+              Connect Google Calendar
+            </Button>
+          </>
+        ) : (
+          <>
+            <div className="flex items-center justify-between">
+              <div className="space-y-0.5">
+                <Label htmlFor="auto-join">Auto-join meetings</Label>
+                <p className="text-xs text-muted-foreground">
+                  Vexa sends a bot to upcoming calendar events with meeting URLs.
+                </p>
+              </div>
+              <Switch
+                id="auto-join"
+                checked={autoJoin}
+                disabled={isSaving}
+                onCheckedChange={(checked) => {
+                  setAutoJoin(checked);
+                  handleSavePreferences(checked, leadTime);
+                }}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="lead-time" className="text-xs">Join this many minutes before start</Label>
+              <div className="flex gap-2">
+                <Input
+                  id="lead-time"
+                  type="number"
+                  min={0}
+                  max={15}
+                  value={leadTime}
+                  className="w-24"
+                  onChange={(e) => setLeadTime(Number(e.target.value))}
+                  disabled={isSaving}
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => handleSavePreferences(autoJoin, leadTime)}
+                  disabled={isSaving}
+                >
+                  {isSaving ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : null}
+                  Save
+                </Button>
+              </div>
+            </div>
+            <div className="pt-2 border-t">
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={handleDisconnect}
+                disabled={isDisconnecting}
+                className="text-destructive hover:text-destructive"
+              >
+                {isDisconnecting ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <Unlink className="h-3 w-3 mr-2" />}
+                Disconnect calendar
+              </Button>
+            </div>
+          </>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 
