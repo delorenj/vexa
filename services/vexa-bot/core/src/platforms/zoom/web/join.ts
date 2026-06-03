@@ -52,8 +52,28 @@ export function buildZoomWebClientUrl(meetingUrl: string): string {
       return meetingUrl;
     }
 
-    // Already a web client URL — return as-is
-    if (meetingUrl.includes('/wc/')) return meetingUrl;
+    // Already a web client URL. Do NOT return as-is: a URL copied from a
+    // browser after Zoom's launch redirect carries stale session/PWA tracking
+    // params (fromPWA=1, ref_from=launch, _x_zm_rtaid, _x_zm_rhtaid). Navigating
+    // to those makes Zoom serve its PWA launcher page (gtm_pageName=pwa, empty
+    // body, no #input-for-name) instead of the web-client pre-join page, so the
+    // bot hangs forever waiting for the name input. Strip everything except the
+    // meeting id (from the path) and pwd, then rebuild a clean /wc/<id>/join URL.
+    if (url.pathname.includes('/wc/')) {
+      const isZoomHost =
+        url.hostname === 'zoom.us' || url.hostname.endsWith('.zoom.us');
+      // /wc/<id>/join  OR  /wc/join/<id>
+      const wcMatch = url.pathname.match(/\/wc\/(?:join\/)?(\d+)/);
+      if (isZoomHost && wcMatch) {
+        const meetingId = wcMatch[1];
+        const pwd = url.searchParams.get('pwd') || '';
+        const clean = new URL(`https://app.zoom.us/wc/${meetingId}/join`);
+        if (pwd) clean.searchParams.set('pwd', pwd);
+        return clean.toString();
+      }
+      // Non-canonical host or unparseable /wc/ path — leave as-is.
+      return meetingUrl;
+    }
 
     // Detect canonical Zoom: hostname is zoom.us or *.zoom.us
     // (NOT zoom-lfx.platform.linuxfoundation.org, which would slip past
