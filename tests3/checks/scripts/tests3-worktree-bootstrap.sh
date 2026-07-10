@@ -5,7 +5,7 @@
 #   (a) target dir exists
 #   (b) tests3/.current-stage seeded at stage: idle, release_id: <test_id>
 #   (c) branch release/<test_id> exists
-#   (d) stage.py next from the new worktree prints `groom`
+#   (d) stage.py next from the new worktree includes `groom`
 # Cleans up unconditionally.
 set -euo pipefail
 
@@ -57,11 +57,11 @@ fi
 
 # (d)
 if [ -d "$TARGET" ]; then
-    NEXT=$(python3 "$TARGET/tests3/lib/stage.py" next | tr -d '[:space:]')
-    if [ "$NEXT" = "groom" ]; then
-        echo "ok: stage.py next reports groom"
+    NEXT=$(python3 "$TARGET/tests3/lib/stage.py" next | tr '\n' ' ')
+    if echo "$NEXT" | grep -q '\bgroom\b'; then
+        echo "ok: stage.py next includes groom"
     else
-        echo "FAIL: stage.py next reports '$NEXT', expected 'groom'" >&2; fail=1
+        echo "FAIL: stage.py next reports '$NEXT', expected to include 'groom'" >&2; fail=1
     fi
 fi
 

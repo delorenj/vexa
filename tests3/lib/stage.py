@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """
-tests3 stage state machine — primitive #5 of release-system-review §2.6.
+tests3 stage state machine for the personal-fork workflow.
 
 One file holds the current stage (`tests3/.current-stage`). One log holds
-history (`tests3/.state/stage-log.ndjson`). Every Makefile target and every
-AI skill guards on stage before acting; illegal transitions hard-fail.
+history (`tests3/.state/stage-log.ndjson`). The system stays stage-aware, but
+it is intentionally lighter than the original upstream release machinery:
+
+- Missing `.current-stage` is treated as `idle`.
+- Planning is encouraged for larger changes, but optional for small ones.
+- `provision` and `deploy` are optional lanes for local runtime setup.
+- `human` is a deliberate self-review pause, not a separate approver.
+- `ship` means "done enough to keep" on this fork, not a production rollout.
 
 Usage:
   python3 tests3/lib/stage.py current                   # print current stage as YAML
@@ -41,20 +47,20 @@ CURRENT = T3 / ".current-stage"
 LOG = T3 / ".state" / "stage-log.ndjson"
 STAGES_DIR = T3 / "stages"
 
-# Canonical state machine (§5.5). For each stage, the set of legal predecessors.
-# "idle" is reachable from teardown or a fresh repo. Develop can be entered from
-# plan (first time) or triage (after a failure).
+# Personal-fork state machine. We keep the original stage names for
+# compatibility with existing docs and tooling, but the paths are much more
+# permissive than the upstream release train.
 TRANSITIONS = {
-    "idle":      {"teardown", None},          # None = uninitialised repo
-    "groom":     {"idle"},
-    "plan":      {"groom"},
-    "develop":   {"plan", "triage"},
-    "provision": {"develop"},                 # first-time provision
-    "deploy":    {"provision", "develop"},    # post-develop, post-provision
-    "validate":  {"deploy"},
-    "triage":    {"validate", "human"},       # validate(red) or human(gap)
-    "human":     {"validate"},                # validate(green)
-    "ship":      {"human"},
+    "idle":      {"teardown", None},
+    "groom":     {"idle", None},
+    "plan":      {"idle", "groom", "triage", None},
+    "develop":   {"idle", "groom", "plan", "triage", None},
+    "provision": {"develop"},
+    "deploy":    {"develop", "provision"},
+    "validate":  {"develop", "deploy"},
+    "triage":    {"validate", "human"},
+    "human":     {"validate", "triage", "develop"},
+    "ship":      {"develop", "validate", "human"},
     "teardown":  {"ship"},
 }
 
@@ -70,7 +76,12 @@ STAGE_ORDER = [
 
 def current() -> dict:
     if not CURRENT.is_file():
-        return {"release_id": None, "stage": None, "entered_at": None, "last_action": None}
+        return {
+            "release_id": None,
+            "stage": "idle",
+            "entered_at": None,
+            "last_action": "implicit idle (no .current-stage file)",
+        }
     return yaml.safe_load(CURRENT.read_text()) or {}
 
 
@@ -187,7 +198,7 @@ def _cmd_next(_):
 
 def _cmd_probe(_):
     s = current()
-    stage = s.get("stage") or "uninitialised"
+    stage = s.get("stage") or "idle"
     print(f"release:   {s.get('release_id') or '-'}")
     print(f"stage:     {stage}")
     if s.get("entered_at"):

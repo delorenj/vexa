@@ -1,24 +1,32 @@
 # Stage: deploy
 
-| field        | value                                                   |
-|--------------|---------------------------------------------------------|
-| Actor        | mechanical                                              |
-| Objective    | Build + push `:dev` images; pull on all provisioned modes. |
-| Inputs       | current `dev` HEAD + provisioned infra                  |
-| Outputs      | every deployment running the current `image_tag`        |
+| field | value |
+|---|---|
+| Actor | human, AI, or scripts |
+| Objective | Refresh the environment you plan to validate against. |
+| Inputs | current code and a prepared environment |
+| Outputs | running code that matches the current working tree or build |
 
-## Steps (Makefile: `release-deploy`)
-1. `lib/stage.py assert-is provision|develop` — deploy may be re-entered from develop after a triage-driven fix.
-2. `make release-build` → publish `:dev` + record `deploy/compose/.last-tag`.
-3. For each mode in scope: pull + restart.
-4. `lib/stage.py enter deploy`.
+## Steps
+
+1. Rebuild, restart, or reload the local runtime as needed.
+2. Confirm you are testing the current version, not stale code.
+3. Move to `validate`.
 
 ## Exit
-All services running the newly-published tag on every mode.
+
+The environment is running the code you intend to check.
 
 ## May NOT
-- Edit code.
-- Run tests.
+
+- Treat this as a public rollout by default.
+- Require this stage when direct local validation is enough.
 
 ## Next
-`validate`.
+
+`validate`
+
+## AI operating context
+
+You are in `deploy`. On this fork, deploy usually means a local restart or
+compose refresh. Keep it practical.

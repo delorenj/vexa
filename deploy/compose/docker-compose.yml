@@ -32,7 +32,7 @@ services:
     healthcheck:
       test:
         ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-vexa}"]
-      interval: 5s
+      interval: 30s
       timeout: 5s
       retries: 5
     volumes:

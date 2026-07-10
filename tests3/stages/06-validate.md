@@ -1,54 +1,34 @@
 # Stage: validate
 
-| field        | value                                                                   |
-|--------------|-------------------------------------------------------------------------|
-| Actor        | mechanical                                                              |
-| Objective    | Three-phase validate (plan / execute / resolve); emit Gate verdict.     |
-| Inputs       | `scope.yaml` + `features/*/dods.yaml` + `registry.yaml`                 |
-| Outputs      | `.state/reports/<mode>/*.json` + `reports/release-<tag>.md` + AUTO-DOD  |
+| field | value |
+|---|---|
+| Actor | human, AI, or scripts |
+| Objective | Build enough confidence that the change works as intended. |
+| Inputs | current code, optional runtime, expected behavior |
+| Outputs | test results, manual findings, and a go/no-go decision |
 
-## Steps (Makefile: `release-validate`)
-1. `lib/stage.py assert-is deploy`.
-2. **PLAN** — `lib/run` builds the execution graph: filter `registry.yaml` by scope × modes, group by `state:`, order stateful serial, stateless parallel.
-3. **EXECUTE** — run the graph; each entry emits `.state/reports/<mode>/<test>.json` via `test_begin/step_*/test_end` helpers (`lib/common.sh`).
-4. **RESOLVE** — `lib/aggregate.py` loads sidecar DoDs + reports, evaluates every DoD, computes per-feature confidence, writes `reports/release-<tag>.md` + updates feature README AUTO-DOD blocks.
-5. Gate verdict:
-   - **green** → `lib/stage.py enter human`.
-   - **red**   → `lib/stage.py enter triage`.
+## Steps
 
-## Authoritative-only — validate is the slow path
-
-Validate is the AUTHORITATIVE cross-mode gate, not the dev loop. Each
-invocation:
-1. Resets the entire stack on every scope mode (release-reset).
-2. Rebuilds + pushes ALL images that have any code change since last
-   release-build (8+ images: bot, lite, runtime-api, api-gateway,
-   admin-api, mcp, meeting-api, dashboard, tts-service).
-3. Runs the full registry × scope matrix on lite + compose + helm.
-
-Wall-clock cost: ~20-30 min per invocation. Justified for the gate,
-NOT for dev iteration.
-
-**On red → triage → develop, do NOT re-fire `release-validate` for
-each iteration of the fix.** The hot-iterate dev loop in
-`tests3/stages/03-develop.md` (Make target: `make hot-iterate SERVICE=<n>
-[SCOPE=<s>]`) rebuilds ONE image and runs scope-filtered tests on
-compose only — typical inner-loop time <5 min.
-
-When the hot-iterate cycle converges (compose tests pass for the fix),
-THEN run the full authoritative `release-deploy` + `release-validate`
-ONCE to re-enter human stage. That single authoritative run is fresh,
-cross-mode, and gate-grade.
+1. Run the checks that fit the change: tests, lint, typecheck, smoke scripts,
+   browser verification, or manual flows.
+2. Compare actual behavior to the intended outcome.
+3. If something fails or looks suspicious, move to `triage`.
+4. If confidence is good enough, move to `ship` or optionally `human`.
 
 ## Exit
-Gate verdict recorded; stage transitioned to `human` (green) or `triage` (red).
+
+You know whether the change is ready to keep, or what still needs fixing.
 
 ## May NOT
-- Edit code.
-- Change infra.
-- Re-try failed tests without root-cause investigation ("flake retry" is forbidden — see triage).
-- **Pass the gate while `BOT_NO_UNJUSTIFIED_FALLBACKS` reports new fallback patterns added in this cycle's diff** without a corresponding `#NNN` issue ref on the same line. The check surfaces matches as warnings on existing code (false-positive risk is high) but FAILS the gate when a NEW fallback is introduced. Captured 2026-05-01 after the v0.10.5.2 cycle shipped `__vexaRecordedChunks` chunk-buffer leak as a "fallback for shutdown-flush" that crashed customer meetings at 24 min. The develop stage's text rule against fallbacks is primary enforcement; this check is the validate-stage backstop.
-- **Pass the gate while `RELEASE_DOCS_NO_PII` finds customer PII in `tests3/releases/<id>/`**. Any real-looking email not `@redacted` or common-name pattern in release artifacts fails the gate. Captured 2026-05-01 after the v0.10.5.2 cycle leaked 5 customer names + emails + GH/Discord handles into the OSS public repo. Anonymize at write-time (`customer-A`, `customer-B`, ...); never copy real names from prod telemetry into release docs.
+
+- Keep rerunning the same failing check without learning anything.
+- Inflate validation into a giant matrix when the task does not need it.
 
 ## Next
-`human` (on green) | `triage` (on red).
+
+`triage`, `human`, or `ship`
+
+## AI operating context
+
+You are in `validate`. The point is confidence, not ceremony. Choose checks
+proportional to the risk and say clearly what was and was not verified.

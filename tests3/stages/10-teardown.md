@@ -1,25 +1,32 @@
 # Stage: teardown
 
-| field        | value                                                      |
-|--------------|------------------------------------------------------------|
-| Actor        | mechanical                                                 |
-| Objective    | Destroy provisioned infra.                                 |
-| Inputs       | `scope.yaml` + `tests3/.state-<mode>/*`                    |
-| Outputs      | clean `.state/`; no residual VMs / clusters                |
+| field | value |
+|---|---|
+| Actor | human, AI, or scripts |
+| Objective | Clean up temporary local runtime state created for the task. |
+| Inputs | running containers, temp files, scratch state, background jobs |
+| Outputs | a tidier local environment |
 
-## Steps (Makefile: `release-teardown`)
-1. `lib/stage.py assert-is ship`.
-2. For each mode in scope: destroy infra (`vm-destroy` / `lke-destroy`).
-3. Archive `releases/<id>/` (keep; never delete).
-4. `lib/stage.py enter teardown`.
-5. Immediately: `lib/stage.py enter idle` to close the cycle.
+## Steps
+
+1. Stop or remove temporary runtime state if it is no longer useful.
+2. Leave anything the user intentionally wants to keep running.
+3. Return to `idle`.
 
 ## Exit
-No VMs / clusters running under `tests3/.state-*/`; `.current-stage` → `idle`.
+
+Temporary task-specific state is cleaned up, or intentionally left in place.
 
 ## May NOT
-- Run against a `release_id` mismatch (destroys wrong infra).
-- Skip any mode's destroy step.
+
+- Destroy environments or running services the user did not ask to remove.
+- Treat cleanup as mandatory when there is nothing meaningful to clean.
 
 ## Next
-`idle`.
+
+`idle`
+
+## AI operating context
+
+You are in `teardown`. Be conservative. Cleanup is good; surprise cleanup is
+not.

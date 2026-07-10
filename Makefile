@@ -90,27 +90,14 @@ release-build:                     ## build + publish :dev to DockerHub + record
 	fi
 
 ## ─────────────────────────────────────────────────────────────────────
-## Release cycle — stage state machine (see tests3/README.md §5.5)
+## Personal workflow — lightweight stage state machine
 ##
-##   0. idle                 — dormant; no active release
-##   0a. release-worktree    — create ../vexa-<id> git worktree so N
-##                             releases run in parallel from one clone
-##                             (#229). Run from the main checkout; then
-##                             cd into the worktree for every step below.
-##   1. release-groom        — cluster issues → groom.md (AI, stage 01)
-##   2. release-plan         — scaffold scope.yaml + plan-approval.yaml (stage 02)
-##   3. release-provision    — VMs + LKE (stage 04)
-##   4. release-deploy       — build :dev + push + redeploy (stage 05)
-##   5. release-validate     — three-phase validate → Gate verdict (stage 06)
-##        on red  → release-triage
-##        on green → release-human
-##   6. release-triage       — classify regression vs gap (stage 07)
-##   7. release-human        — code review + bounded eyeroll (stage 08)
-##   8. release-ship         — merge dev→main; promote :latest (stage 09)
-##   9. release-teardown     — destroy infra (stage 10)
+##   Common path: idle -> plan -> develop -> validate -> ship -> idle
+##   Small path:  idle -> develop -> validate -> ship
+##   Runtime path: develop -> provision -> deploy -> validate
 ##
-## Every target asserts stage before acting, transitions stage on success.
-## Scope drives: SCOPE=tests3/releases/<id>/scope.yaml
+## The heavier release-* targets are still available, but on this fork they
+## are optional tools rather than mandatory ceremony.
 ## ─────────────────────────────────────────────────────────────────────
 
 # Resolve which modes this scope touches (used by every stage below).
@@ -135,10 +122,10 @@ release-groom:                     ## stage 01: cluster issues → releases/<id>
 	touch tests3/releases/$$ID/groom.md; \
 	echo "  created tests3/releases/$$ID/groom.md"; \
 	$(_STAGE) enter groom --release $$ID --actor make:release-groom; \
-	echo "  → next: fill groom.md with issue packs; human approves at least one pack; then \`make release-plan SCOPE=tests3/releases/$$ID/scope.yaml\`"
+	echo "  → next: capture rough notes, then either \`make release-plan ID=$$ID\` or jump to \`python3 tests3/lib/stage.py enter develop --release $$ID\`"
 
 release-plan:                      ## stage 02: scaffold scope.yaml + plan-approval.yaml
-	@$(_STAGE) assert-is groom
+	@python3 -c "import sys; sys.path.insert(0,'tests3/lib'); import stage; s=stage.current().get('stage'); sys.exit(0 if s in ('idle','groom') else (print(f\"stage must be idle or groom, got {s}\", file=sys.stderr) or 1))"
 	@ID=$${ID:?set ID=<YYMMDD-slug>}; \
 	mkdir -p tests3/releases/$$ID; \
 	if [ -f tests3/releases/$$ID/scope.yaml ]; then \
@@ -150,7 +137,7 @@ release-plan:                      ## stage 02: scaffold scope.yaml + plan-appro
 	fi
 	@ID=$${ID:?}; touch tests3/releases/$$ID/plan-approval.yaml
 	@ID=$${ID:?}; $(_STAGE) enter plan --release $$ID --actor make:release-plan
-	@echo "  → fill scope.yaml + plan-approval.yaml (approved: true on every item) then \`make release-provision SCOPE=tests3/releases/$$ID/scope.yaml\`"
+	@echo "  → fill scope.yaml lightly as needed, then enter develop when you're ready to build"
 
 # Stage 03 `develop` has no Makefile target — it's "humans write code" with
 # AI assist. The stage is entered by release-plan (once plan-approval is
@@ -184,14 +171,9 @@ release-deploy:                    ## stage 05: build + push :dev + redeploy to 
 	done; wait
 	@$(_STAGE) enter deploy --actor make:release-deploy
 
-release-validate:                  ## stage 06: three-phase validate → Gate verdict (green→human / red→triage)
-	@$(_STAGE) assert-is deploy
+release-validate:                  ## stage 06: validate current work (supports direct develop -> validate)
+	@python3 -c "import sys; sys.path.insert(0,'tests3/lib'); import stage; s=stage.current().get('stage'); sys.exit(0 if s in ('develop','deploy') else (print(f\"stage must be develop or deploy, got {s}\", file=sys.stderr) or 1))"
 	@test -n "$(SCOPE)" || (echo "  ERROR: set SCOPE" && exit 2)
-	# Enter `validate` BEFORE running the matrix. Without this, the
-	# transition deploy→triage on red is illegal (triage's legal
-	# predecessors are {validate, human} per stage.py:55) — the recipe
-	# would fail with "illegal transition 'deploy' → 'triage'" even
-	# though the matrix produced a clean red verdict. v0.10.5 R4 fix.
 	@$(_STAGE) enter validate --actor make:release-validate --reason "begin gate matrix"
 	@$(MAKE) --no-print-directory release-full SCOPE=$(SCOPE) && \
 		($(_STAGE) enter human --actor make:release-validate --reason "gate green" && echo "  → stage: human") || \

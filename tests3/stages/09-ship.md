@@ -1,29 +1,33 @@
 # Stage: ship
 
-| field        | value                                                               |
-|--------------|---------------------------------------------------------------------|
-| Actor        | mechanical                                                          |
-| Objective    | Merge `dev → main`; promote `:dev → :latest` for every image.       |
-| Inputs       | both Gate + human-approval green                                    |
-| Outputs      | updated `main` branch, updated `:latest` tags on DockerHub          |
+| field | value |
+|---|---|
+| Actor | human or AI |
+| Objective | Mark the task as complete enough to keep on this fork. |
+| Inputs | validated change and optional review decision |
+| Outputs | saved work: commit, merge, tag, or explicit done state |
 
-## Steps (Makefile: `release-ship`)
-1. `lib/stage.py assert-is human`.
-2. Re-verify: `release-human-gate` passes (all checklist items `[x]`); aggregator gate on the latest report is green.
-3. Push `release/vm-validated` commit status on HEAD (required by branch protection).
-4. Open PR dev → main (or reuse existing); merge.
-5. Promote `:dev → :latest` on every image.
-6. Fix `env-example` on main (IMAGE_TAG=latest — the `ENV_EXAMPLE_LATEST_ON_MAIN` lock).
-7. `lib/stage.py enter ship`.
+## Steps
+
+1. Keep the work in whatever form makes sense: commit, merge, or leave staged
+   for later if that is the user's preference.
+2. Record any brief note worth keeping.
+3. Return to `idle`, optionally via `teardown`.
 
 ## Exit
-`main` contains the merge commit; `:latest` tags updated; `release/vm-validated` status success on HEAD.
+
+The change is retained intentionally and the task is considered complete.
 
 ## May NOT
-- Edit code.
-- Skip either gate re-verification.
-- Force-push main.
-- Skip `env-example` fix (static lock will trip on next run).
+
+- Pretend "ship" means production rollout unless the task explicitly says so.
+- Force a merge or cleanup pattern the user did not ask for.
 
 ## Next
-`teardown`.
+
+`teardown` or `idle`
+
+## AI operating context
+
+You are in `ship`. On this fork, ship means "done enough to keep." Match the
+user's actual workflow instead of assuming a release train.

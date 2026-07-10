@@ -1,33 +1,33 @@
 # Stage: triage
 
-| field        | value                                                                        |
-|--------------|------------------------------------------------------------------------------|
-| Actor        | AI + human (AI classifies; human decides)                                    |
-| Objective    | Classify every failing DoD as regression OR gap; surface next-fix target.   |
-| Inputs       | `.state/reports/<mode>/*.json` + `reports/release-<tag>.md` + failing DoDs   |
-| Outputs      | `releases/<id>/triage-log.md` — classification + next-fix target             |
+| field | value |
+|---|---|
+| Actor | human or AI |
+| Objective | Explain failures clearly enough that the next fix is obvious. |
+| Inputs | failed checks, confusing behavior, validation notes |
+| Outputs | likely cause, next fix target, and any temporary scope adjustment |
 
 ## Steps
-1. `lib/stage.py assert-is triage` — halt if wrong stage.
-2. Parse release report; enumerate every DoD with status ≠ `pass`.
-3. For each failing DoD, classify:
-   - **regression** — existing code path broken; cite the bound check, expected vs actual, touched commits.
-   - **gap** — the test isn't reliable; cite root cause (race, timing, infra fragility, misowned DoD). Do NOT call it "flake".
-4. Write `releases/<id>/triage-log.md` with one entry per failing DoD.
-5. HALT. Present to human. Human writes `fix this first: <DoD-id>` or `accept this gap, do not fix` in the log.
+
+1. State what failed.
+2. State what you expected instead.
+3. Identify the most likely root cause or uncertainty.
+4. Choose the next fix and return to `develop`.
 
 ## Exit
-`triage-log.md` contains a human-written line: `fix this first: <DoD-id>` or `accept this gap, do not fix`.
+
+There is a clear next implementation step.
 
 ## May NOT
-- Edit code (that's `develop`).
-- Run tests, rebuild images, re-provision.
-- Classify any failure as "flake" without root-cause analysis.
-- Advance stage without human confirmation.
+
+- Hide uncertainty behind vague labels like "just flaky" without explanation.
+- Stay in analysis forever when the next useful experiment is obvious.
 
 ## Next
-`develop` — on human designates next-fix target (usual path).
-`human` — if all failures are accepted gaps (rare).
+
+`develop`
 
 ## AI operating context
-You are in `triage`. Your objective: classify every failing DoD as regression or gap and surface the next-fix target for human decision. Read release report + `.state/reports/*.json` + sidecar DoDs + `registry.yaml`. Produce `triage-log.md` — one entry per failing DoD. Exit when the log exists and the human has designated the next fix. You may NOT edit code, run tests, or advance stage. Refuse ad-hoc fixes: "I am in triage; I may not edit code. That requires stage develop." If a failure looks non-deterministic, investigate root cause. Do not classify as "flake".
+
+You are in `triage`. Keep the write-up short and useful. The goal is not a
+postmortem. The goal is to make the next edit sharper.

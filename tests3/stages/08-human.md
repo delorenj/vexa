@@ -1,52 +1,33 @@
 # Stage: human
 
-| field        | value                                                                           |
-|--------------|---------------------------------------------------------------------------------|
-| Actor        | AI (prepare) + human (sign off)                                                 |
-| Objective    | (A) code review + (B) bounded manual eyeroll; both required before ship.       |
-| Inputs       | `scope.yaml` + `human-always.yaml` + auto-generated `code-review.md`            |
-| Outputs      | `releases/<id>/human-approval.yaml` — both parts `approved: true`               |
-
-## Part A — Code review
-
-AI generates `releases/<id>/code-review.md` with:
-- Per-commit summary (what + why + risk + touched DoDs).
-- Diffs grouped by concern, not git order.
-- Risk notes (invariants, ordering deps, anything a reviewer might miss).
-- Open questions for the human.
-
-Human reads + approves → Part B unlocks.
-
-## Part B — Bounded manual eyeroll
-
-AI generates `releases/<id>/human-checklist.md` (union of `human-always.yaml` accumulated items + scope-specific `human_verify[]` + URLs/env/assets). Human ticks each box.
-
-If human finds a bug:
-- Applies every release → graduate to `human-always.yaml` (Registry grows).
-- Specific to this release → block ship, file as scope issue → back to `triage`.
+| field | value |
+|---|---|
+| Actor | the repo owner, optionally with AI prep |
+| Objective | Pause for deliberate self-review before keeping a risky change. |
+| Inputs | implemented change and validation results |
+| Outputs | explicit keep/fix decision |
 
 ## Steps
-1. `lib/stage.py assert-is human`.
-2. Generate `code-review.md` (AI) → human reviews Part A → sets `code_review_approved: true`.
-3. Generate `human-checklist.md` (mechanical) → human ticks every item → sets `eyeroll_approved: true`.
-4. Write `human-approval.yaml` with both parts + signer + timestamp.
+
+1. Read the change summary and validation notes.
+2. Do any slower review you want: code skim, UX pass, auth sanity check,
+   destructive-path review, or "sleep on it" pause.
+3. Decide whether to `ship` or go back to `triage` / `develop`.
 
 ## Exit
-Both parts signed. `human-approval.yaml` contains:
-```yaml
-code_review_approved: true
-eyeroll_approved: true
-```
+
+You have consciously decided whether the change is good enough to keep.
 
 ## May NOT
-- Edit code.
-- Change infra.
-- Skip code review.
-- Auto-sign either part.
+
+- Pretend this is a separate mandatory approver on a solo fork.
+- Use this stage for routine low-risk edits unless you want the pause.
 
 ## Next
-`ship` — on both parts signed.
-`triage` — if human found a gap (either part).
+
+`ship`, `triage`, or `develop`
 
 ## AI operating context
-You are in `human`. Two parts: (A) prepare the code review packet, (B) translate any human bug-report into a formal issue via `release-issue-add` (AI does this, not the human — see §7-human skill). Required fields (`GAP`, `NEW_CHECKS`) are derived by you, not asked from the human. You may NOT edit code or change infra. If a human report becomes a new scope issue, transition to `triage` via `stage.py enter triage`.
+
+You are in `human`. Help prepare a clear review pass, but remember the user is
+the reviewer. This stage is optional and most valuable for high-risk work.

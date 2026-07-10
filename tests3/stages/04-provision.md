@@ -1,28 +1,32 @@
 # Stage: provision
 
-| field        | value                                                       |
-|--------------|-------------------------------------------------------------|
-| Actor        | mechanical                                                  |
-| Objective    | Stand up fresh infrastructure per `scope.deployments.modes`.|
-| Inputs       | `scope.yaml`                                                |
-| Outputs      | `tests3/.state-<mode>/*` populated; infra ready             |
+| field | value |
+|---|---|
+| Actor | human, AI, or scripts |
+| Objective | Prepare any local or disposable environment needed for validation. |
+| Inputs | current code and runtime requirements |
+| Outputs | environment ready for deploy or direct validation |
 
-## Steps (Makefile: `release-provision`)
-1. `lib/stage.py assert-is develop` — must have completed develop first.
-2. For each mode in `scope.deployments.modes`: run the mode's provision script in parallel.
-   - `lite`    → `tests3 vm-provision-lite`
-   - `compose` → `tests3 vm-provision-compose`
-   - `helm`    → `tests3 lke-provision && tests3 lke-setup`
-3. Wait for all to succeed.
-4. `lib/stage.py enter provision`.
+## Steps
+
+1. Start or prepare the dependencies this change needs.
+2. Record any setup details that will matter during validation.
+3. Continue to `deploy` if the environment must be refreshed with current code.
 
 ## Exit
-All required state markers exist: `tests3/.state-<mode>/vm_ip` (or `lke_node_ip`).
+
+The environment exists and is ready to receive the current changes.
 
 ## May NOT
-- Run tests.
-- Edit code.
-- Skip failed infra ("works on existing VMs" is not allowed — fresh every cycle).
+
+- Assume every task needs this stage.
+- Turn one-off local setup into a fake production ritual.
 
 ## Next
-`deploy`.
+
+`deploy` or `validate`
+
+## AI operating context
+
+You are in `provision`. Only use this stage when the task genuinely needs a
+runtime environment. Most small repo changes can skip it.
