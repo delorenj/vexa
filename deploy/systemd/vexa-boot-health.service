@@ -1,0 +1,17 @@
+[Unit]
+Description=Vexa boot health — ensure meeting-bot image + local transcription stack
+Documentation=file:%h/code/vexa/scripts/vexa-boot-health.sh
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Docker readiness is handled by the script's own wait-loop, because a systemd
+# *user* unit can't reliably order After= the system-level docker.service.
+ExecStart=%h/code/vexa/scripts/vexa-boot-health.sh
+TimeoutStartSec=1800
+# If the bot image needs a from-scratch rebuild, that can take a while; don't
+# let systemd kill it mid-build.
+
+[Install]
+WantedBy=default.target

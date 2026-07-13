@@ -1,0 +1,8 @@
+[Unit]
+Description=Vexa bot-image guard — rebuild vexaai/vexa-bot:latest if a prune removed it
+Documentation=file:%h/code/vexa/scripts/ensure-vexa-bot-image.sh
+
+[Service]
+Type=oneshot
+ExecStart=%h/code/vexa/scripts/ensure-vexa-bot-image.sh
+TimeoutStartSec=1800
