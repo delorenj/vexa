@@ -117,6 +117,18 @@ Every other meeting/session match is `ABSENT` across the entire bucket. Meetings
 `meetings.data.recordings` representation, and the live recording API correctly
 normalizes each to one recording.
 
+The 104 objects outside the 20-row window also reconcile exactly; there are no
+unmapped recording prefixes and no additional zero-output recovery candidate:
+
+| Meeting | Session row | Recording ID | Objects | Durable transcript rows |
+|---:|---|---:|---|---:|
+| 3 | `d871eb03-75ac-4292-bdcd-16032fba1e2f` | 885237926108 | 36 chunks, 9,896,659 bytes; no master | 71 |
+| 19 | `fc37de4c-80ab-4492-a2f2-181d30f3884a` | 702776261822 | 67 chunks + master, 21,318,476 stored bytes | 77 |
+
+Thus every MinIO-backed meeting already has transcript rows (meetings 3, 19,
+24, and 25 have 71, 77, 203, and 123 respectively). No meeting with zero
+transcript rows has an audio object that can be transcribed after the fact.
+
 For meetings 23/27/39, retained bot tails show capture had advanced to chunk
 sequences 127-129, 12-13, and 74-75 respectively. Each terminal retry received
 HTTP 500 with the safe response class `Failed to upload recording to storage`.
