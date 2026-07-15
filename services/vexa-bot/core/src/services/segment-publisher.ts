@@ -31,6 +31,28 @@ export interface SpeakerEvent {
   timestamp: number;
 }
 
+/**
+ * Canonical publisher-boundary representation. Keep this mapper shared by
+ * collector XADD payloads, pending snapshots, and direct WebSocket bundles so
+ * origin metadata cannot disappear on only one delivery path.
+ */
+export function normalizeTranscriptionSegment(segment: TranscriptionSegment) {
+  return {
+    start: segment.start,
+    end: segment.end,
+    text: segment.text,
+    language: segment.language,
+    completed: segment.completed ?? true,
+    speaker: segment.speaker,
+    segment_id: segment.segment_id,
+    ...(segment.absolute_start_time !== undefined && { absolute_start_time: segment.absolute_start_time }),
+    ...(segment.absolute_end_time !== undefined && { absolute_end_time: segment.absolute_end_time }),
+    ...(segment.source !== undefined && { source: segment.source }),
+    ...(segment.caption_text !== undefined && { caption_text: segment.caption_text }),
+    ...(segment.speaker_source !== undefined && { speaker_source: segment.speaker_source }),
+  };
+}
+
 export interface SegmentPublisherConfig {
   /** Redis URL, e.g. "redis://localhost:6379" */
   redisUrl: string;
@@ -180,6 +202,7 @@ export class SegmentPublisher {
   async publishSegment(segment: TranscriptionSegment): Promise<void> {
     try {
       const client = await this.ensureConnected();
+      const normalizedSegment = normalizeTranscriptionSegment(segment);
 
       // XADD: collector format — single 'payload' field with JSON
       const payload = JSON.stringify({
@@ -188,17 +211,7 @@ export class SegmentPublisher {
         uid: this.sessionUid,
         platform: this.platform,
         meeting_id: this.meetingId,
-        segments: [{
-          start: segment.start,
-          end: segment.end,
-          text: segment.text,
-          language: segment.language,
-          completed: segment.completed ?? true,
-          speaker: segment.speaker,
-          segment_id: segment.segment_id,
-          ...(segment.absolute_start_time && { absolute_start_time: segment.absolute_start_time }),
-          ...(segment.absolute_end_time && { absolute_end_time: segment.absolute_end_time }),
-        }],
+        segments: [normalizedSegment],
       });
 
       await client.xAdd(this.segmentStreamKey, '*', { payload });
@@ -206,11 +219,9 @@ export class SegmentPublisher {
       // PUBLISH: flat JSON for real-time delivery via gateway → WebSocket → dashboard
       const channel = `meeting:${this.meetingId}:segments`;
       await client.publish(channel, JSON.stringify({
-        ...segment,
+        ...normalizedSegment,
         meeting_id: this.meetingId,
         timestamp: Date.now(),
-        ...(segment.absolute_start_time && { absolute_start_time: segment.absolute_start_time }),
-        ...(segment.absolute_end_time && { absolute_end_time: segment.absolute_end_time }),
       }));
     } catch (err: any) {
       log(`[SegmentPublisher] Failed to publish segment: ${err.message}`);
@@ -226,13 +237,6 @@ export class SegmentPublisher {
     try {
       const client = await this.ensureConnected();
 
-      const mapSeg = (s: TranscriptionSegment) => ({
-        start: s.start, end: s.end, text: s.text, language: s.language,
-        completed: s.completed ?? true, speaker: s.speaker, segment_id: s.segment_id,
-        ...(s.absolute_start_time && { absolute_start_time: s.absolute_start_time }),
-        ...(s.absolute_end_time && { absolute_end_time: s.absolute_end_time }),
-      });
-
       // XADD confirmed segments for persistence (collector picks these up)
       for (const seg of confirmed) {
         const payload = JSON.stringify({
@@ -241,7 +245,7 @@ export class SegmentPublisher {
           uid: this.sessionUid,
           platform: this.platform,
           meeting_id: this.meetingId,
-          segments: [mapSeg(seg)],
+          segments: [normalizeTranscriptionSegment(seg)],
         });
         await client.xAdd(this.segmentStreamKey, '*', { payload });
       }
@@ -249,7 +253,7 @@ export class SegmentPublisher {
       // Store pending snapshot in Redis (full replace per speaker, short TTL)
       const pendingKey = `meeting:${this.meetingId}:pending:${speaker}`;
       if (pending.length > 0) {
-        await client.set(pendingKey, JSON.stringify(pending.map(mapSeg)), { EX: 60 });
+        await client.set(pendingKey, JSON.stringify(pending.map(normalizeTranscriptionSegment)), { EX: 60 });
       } else {
         await client.del(pendingKey);
       }
@@ -260,8 +264,8 @@ export class SegmentPublisher {
         type: 'transcript',
         meeting: { id: parseInt(this.meetingId) },
         speaker,
-        confirmed: confirmed.map(mapSeg),
-        pending: pending.map(mapSeg),
+        confirmed: confirmed.map(normalizeTranscriptionSegment),
+        pending: pending.map(normalizeTranscriptionSegment),
         ts: new Date().toISOString(),
       }));
     } catch (err: any) {

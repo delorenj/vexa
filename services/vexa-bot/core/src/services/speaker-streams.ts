@@ -48,6 +48,31 @@ interface SpeakerBuffer {
   generation: number;
   /** Last confirmed text — passed as prompt to Whisper for context continuity */
   lastConfirmedText: string;
+  /** Submission currently allowed to mutate this generation. */
+  activeSubmissionId: number | null;
+}
+
+export interface SpeakerSubmissionContext {
+  generation: number;
+  submissionId: number;
+  submittedAtMs: number;
+}
+
+export interface SpeakerOutageTrimEvent {
+  speakerId: string;
+  speakerName: string;
+  reason: 'transient_unavailable' | 'circuit_unavailable';
+  droppedSamples: number;
+  retainedSamples: number;
+  retainedDurationSec: number;
+}
+
+export interface SpeakerBufferStats {
+  totalSamples: number;
+  unconfirmedSamples: number;
+  inFlight: boolean;
+  generation: number;
+  activeSubmissionId: number | null;
 }
 
 export interface SpeakerStreamManagerConfig {
@@ -63,6 +88,14 @@ export interface SpeakerStreamManagerConfig {
   idleTimeoutSec?: number;
   /** Sample rate. Default: 16000 */
   sampleRate?: number;
+  /** Recent unconfirmed audio retained while ASR is unavailable. Default: 10 seconds */
+  outageRetentionDurationSec?: number;
+  /** Readiness gate. False retains/trims audio without invoking the ASR callback. */
+  canSubmit?: () => boolean;
+  /** Injectable wall clock for deterministic tests. */
+  now?: () => number;
+  /** Explicit telemetry hook for samples dropped during an ASR outage. */
+  onOutageTrim?: (event: SpeakerOutageTrimEvent) => void;
 }
 
 export class SpeakerStreamManager {
@@ -74,13 +107,15 @@ export class SpeakerStreamManager {
   private maxBufferDuration: number;
   private idleTimeoutSec: number;
   private sampleRate: number;
+  private outageRetentionDurationSec: number;
+  private canSubmit: () => boolean;
+  private now: () => number;
+  private onOutageTrim: ((event: SpeakerOutageTrimEvent) => void) | undefined;
+  private nextSubmissionId = 1;
   /** Audio carried forward from a flushed short segment — prepended to the next feedAudio call */
   private carryForward: Float32Array[] = [];
-  /** Generation at time of last submission — used to detect stale responses after fullReset */
-  private submitGeneration: Map<string, number> = new Map();
-
   /** Called when unconfirmed audio needs transcription. */
-  onSegmentReady: ((speakerId: string, speakerName: string, audioBuffer: Float32Array) => void) | null = null;
+  onSegmentReady: ((speakerId: string, speakerName: string, audioBuffer: Float32Array, context: SpeakerSubmissionContext) => void | Promise<void>) | null = null;
 
   /** Called when a segment is confirmed and should be published. */
   onSegmentConfirmed: ((speakerId: string, speakerName: string, transcript: string, bufferStartMs: number, bufferEndMs: number, segmentId: string) => void) | null = null;
@@ -92,12 +127,16 @@ export class SpeakerStreamManager {
     this.maxBufferDuration = config?.maxBufferDuration ?? 30;
     this.idleTimeoutSec = config?.idleTimeoutSec ?? 15;
     this.sampleRate = config?.sampleRate ?? 16000;
+    this.outageRetentionDurationSec = Math.max(0, config?.outageRetentionDurationSec ?? 10);
+    this.canSubmit = config?.canSubmit ?? (() => true);
+    this.now = config?.now ?? Date.now;
+    this.onOutageTrim = config?.onOutageTrim;
   }
 
   addSpeaker(speakerId: string, speakerName: string): void {
     if (this.buffers.has(speakerId)) return;
 
-    const now = Date.now();
+    const now = this.now();
     this.buffers.set(speakerId, {
       speakerId,
       speakerName,
@@ -116,9 +155,15 @@ export class SpeakerStreamManager {
       carryForwardSamples: 0,
       generation: 0,
       lastConfirmedText: '',
+      activeSubmissionId: null,
     });
 
-    const timer = setInterval(() => this.trySubmit(speakerId), this.submitInterval * 1000);
+    const timer = setInterval(() => {
+      void this.trySubmit(speakerId).catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : 'unknown submission error';
+        log(`[SpeakerStreams] Submission timer failed for "${speakerName}": ${message}`);
+      });
+    }, this.submitInterval * 1000);
     this.timers.set(speakerId, timer);
 
     log(`[SpeakerStreams] Added speaker "${speakerName}" (${speakerId})`);
@@ -132,13 +177,14 @@ export class SpeakerStreamManager {
     // start time reflects when audio actually arrived, not when the buffer was
     // cleared. Critical for speaker-mapper: offset words use this as their base.
     if (buffer.totalSamples === 0) {
-      buffer.windowStartMs = Date.now();
-      buffer.bufferStartMs = Date.now();
+      const now = this.now();
+      buffer.windowStartMs = now;
+      buffer.bufferStartMs = now;
     }
 
     buffer.chunks.push(audioData);
     buffer.totalSamples += audioData.length;
-    buffer.lastAudioTimestamp = Date.now();
+    buffer.lastAudioTimestamp = this.now();
     buffer.idleSubmitted = false;
   }
 
@@ -152,26 +198,27 @@ export class SpeakerStreamManager {
    * @param segmentEndSec - end time (seconds) of the last segment Whisper returned,
    *                        relative to the start of the submitted audio.
    */
-  handleTranscriptionResult(speakerId: string, transcript: string, segmentEndSec?: number, segments?: WhisperSegment[]): void {
+  handleTranscriptionResult(
+    speakerId: string,
+    transcript: string,
+    segmentEndSec?: number,
+    segments?: WhisperSegment[],
+    submission?: SpeakerSubmissionContext,
+  ): boolean {
     const buffer = this.buffers.get(speakerId);
-    if (!buffer) return;
-
-    buffer.inFlight = false;
+    if (!buffer) return false;
 
     // Discard stale responses: if the buffer was reset (generation bumped)
     // while a Whisper request was in flight, this response is for audio that
     // no longer exists. Accepting it would poison lastTranscript with text
     // from a previous segment.
-    const submitGen = this.submitGeneration.get(speakerId);
-    if (submitGen !== undefined && submitGen < buffer.generation) {
-      return;
-    }
+    if (!this.acceptSubmissionResponse(buffer, submission)) return false;
 
     if (!transcript || transcript.trim().length === 0) {
       if (buffer.idleSubmitted) {
         this.fullReset(buffer);
       }
-      return;
+      return true;
     }
 
     const trimmed = transcript.trim();
@@ -182,14 +229,14 @@ export class SpeakerStreamManager {
       if (buffer.idleSubmitted) {
         this.fullReset(buffer);
       }
-      return;
+      return true;
     }
 
     // Idle/flush submit — emit immediately, this is the last chance
     if (buffer.idleSubmitted) {
       this.emitSegment(buffer, trimmed);
       this.fullReset(buffer);
-      return;
+      return true;
     }
 
     // Word-level prefix confirmation (LocalAgreement-2, UFAL whisper_streaming).
@@ -252,7 +299,7 @@ export class SpeakerStreamManager {
           const lastConfirmedSeg = segments[confirmedSegCount - 1];
           this.advanceOffset(buffer, lastConfirmedSeg.end);
           buffer.windowStartMs = baseWindowMs + Math.floor(lastConfirmedSeg.end * 1000);
-          return;
+          return true;
         }
       }
 
@@ -273,6 +320,19 @@ export class SpeakerStreamManager {
       this.emitSegment(buffer, trimmed);
       this.advanceOffset(buffer, segmentEndSec);
     }
+    return true;
+  }
+
+  /**
+   * Release an unavailable ASR attempt without treating it as empty speech.
+   * The newest bounded window is retained for a later half-open probe.
+   */
+  handleTranscriptionUnavailable(speakerId: string, submission?: SpeakerSubmissionContext): boolean {
+    const buffer = this.buffers.get(speakerId);
+    if (!buffer || !this.acceptSubmissionResponse(buffer, submission)) return false;
+    buffer.idleSubmitted = false;
+    this.trimForOutage(buffer, 'transient_unavailable');
+    return true;
   }
 
   removeSpeaker(speakerId: string): void {
@@ -315,11 +375,41 @@ export class SpeakerStreamManager {
   }
 
   getBufferStartMs(speakerId: string): number {
-    return this.buffers.get(speakerId)?.windowStartMs ?? Date.now();
+    return this.buffers.get(speakerId)?.windowStartMs ?? this.now();
   }
 
   getLastConfirmedText(speakerId: string): string {
     return this.buffers.get(speakerId)?.lastConfirmedText ?? '';
+  }
+
+  getBufferStats(speakerId: string): SpeakerBufferStats | undefined {
+    const buffer = this.buffers.get(speakerId);
+    if (!buffer) return undefined;
+    return {
+      totalSamples: buffer.totalSamples,
+      unconfirmedSamples: this.unconfirmedSamples(buffer),
+      inFlight: buffer.inFlight,
+      generation: buffer.generation,
+      activeSubmissionId: buffer.activeSubmissionId,
+    };
+  }
+
+  /** Invalidate in-flight work and discard audio at an explicit fallback boundary. */
+  resetSpeaker(speakerId: string, reason: string): boolean {
+    const buffer = this.buffers.get(speakerId);
+    if (!buffer) return false;
+    const droppedSamples = buffer.totalSamples;
+    this.fullReset(buffer);
+    log(`[SpeakerStreams] Reset "${buffer.speakerName}" at ${reason} boundary (${(droppedSamples / this.sampleRate).toFixed(1)}s discarded)`);
+    return true;
+  }
+
+  resetSpeakers(predicate: (speakerId: string) => boolean, reason: string): number {
+    let resetCount = 0;
+    for (const speakerId of this.buffers.keys()) {
+      if (predicate(speakerId) && this.resetSpeaker(speakerId, reason)) resetCount++;
+    }
+    return resetCount;
   }
 
   removeAll(): void {
@@ -338,6 +428,11 @@ export class SpeakerStreamManager {
   async flushSpeaker(speakerId: string, force: boolean = false): Promise<void> {
     const buffer = this.buffers.get(speakerId);
     if (!buffer) return;
+
+    if (!this.canSubmit()) {
+      this.trimForOutage(buffer, 'circuit_unavailable');
+      return;
+    }
 
     const unconfirmedSec = this.unconfirmedSamples(buffer) / this.sampleRate;
 
@@ -374,9 +469,14 @@ export class SpeakerStreamManager {
     const buffer = this.buffers.get(speakerId);
     if (!buffer || buffer.inFlight) return;
 
+    if (!this.canSubmit()) {
+      this.trimForOutage(buffer, 'circuit_unavailable');
+      return;
+    }
+
     const unconfirmedSec = this.unconfirmedSamples(buffer) / this.sampleRate;
     const totalSec = buffer.totalSamples / this.sampleRate;
-    const idleMs = Date.now() - buffer.lastAudioTimestamp;
+    const idleMs = this.now() - buffer.lastAudioTimestamp;
 
     // Idle timeout
     if (idleMs > this.idleTimeoutSec * 1000 && this.unconfirmedSamples(buffer) > 0) {
@@ -445,12 +545,24 @@ export class SpeakerStreamManager {
     }
 
     buffer.inFlight = true;
-    this.submitGeneration.set(buffer.speakerId, buffer.generation);
+    const context: SpeakerSubmissionContext = {
+      generation: buffer.generation,
+      submissionId: this.nextSubmissionId++,
+      submittedAtMs: this.now(),
+    };
+    buffer.activeSubmissionId = context.submissionId;
 
     try {
-      this.onSegmentReady(buffer.speakerId, buffer.speakerName, combined);
-    } catch (err: any) {
-      buffer.inFlight = false;
+      await this.onSegmentReady(buffer.speakerId, buffer.speakerName, combined, context);
+    } catch (error: unknown) {
+      // Only release the submission that threw. A reset/new submission may have
+      // superseded it while the async callback was pending.
+      if (buffer.generation === context.generation && buffer.activeSubmissionId === context.submissionId) {
+        buffer.inFlight = false;
+        buffer.activeSubmissionId = null;
+      }
+      const message = error instanceof Error ? error.message : 'unknown callback error';
+      log(`[SpeakerStreams] Submission callback failed for "${buffer.speakerName}": ${message}`);
     }
   }
 
@@ -468,7 +580,7 @@ export class SpeakerStreamManager {
       log(`[SpeakerStreams] Dedup skip for "${buffer.speakerName}": "${text.substring(0, 50)}" (same as last confirmed)`);
       return;
     }
-    const endMs = Date.now();
+    const endMs = this.now();
     const segmentId = `${buffer.speakerId}:${buffer.sequenceNumber}`;
     this.onSegmentConfirmed(buffer.speakerId, buffer.speakerName, text, buffer.windowStartMs, endMs, segmentId);
     buffer.sequenceNumber++;
@@ -505,7 +617,7 @@ export class SpeakerStreamManager {
     buffer.lastTranscript = '';
     buffer.confirmCount = 0;
     buffer.lastWords = [];
-    buffer.windowStartMs = Date.now();
+    buffer.windowStartMs = this.now();
 
     log(`[SpeakerStreams] Offset advanced for "${buffer.speakerName}" (confirmed=${buffer.confirmedSamples}, total=${buffer.totalSamples}, trimmed to ${buffer.chunks.length} chunks)`);
   }
@@ -539,6 +651,72 @@ export class SpeakerStreamManager {
     buffer.confirmedSamples = 0;
   }
 
+  private acceptSubmissionResponse(buffer: SpeakerBuffer, submission?: SpeakerSubmissionContext): boolean {
+    if (submission && (
+      submission.generation !== buffer.generation
+      || submission.submissionId !== buffer.activeSubmissionId
+    )) {
+      log(`[SpeakerStreams] Ignored stale response for "${buffer.speakerName}" (submission=${submission.submissionId}, generation=${submission.generation}, current=${buffer.generation})`);
+      return false;
+    }
+
+    buffer.inFlight = false;
+    buffer.activeSubmissionId = null;
+    return true;
+  }
+
+  private trimForOutage(buffer: SpeakerBuffer, reason: SpeakerOutageTrimEvent['reason']): void {
+    // Remove already-confirmed audio first. Only the unconfirmed tail is useful
+    // for a recovery probe.
+    this.trimBuffer(buffer);
+
+    const maxRetainedSamples = Math.max(0, Math.floor(this.outageRetentionDurationSec * this.sampleRate));
+    const samplesToDrop = Math.max(0, buffer.totalSamples - maxRetainedSamples);
+    if (samplesToDrop === 0) return;
+
+    this.dropOldestSamples(buffer, samplesToDrop);
+    buffer.lastTranscript = '';
+    buffer.confirmCount = 0;
+    buffer.lastWords = [];
+
+    const event: SpeakerOutageTrimEvent = {
+      speakerId: buffer.speakerId,
+      speakerName: buffer.speakerName,
+      reason,
+      droppedSamples: samplesToDrop,
+      retainedSamples: buffer.totalSamples,
+      retainedDurationSec: buffer.totalSamples / this.sampleRate,
+    };
+    log(`[SpeakerStreams] ASR unavailable for "${buffer.speakerName}": dropped oldest ${(samplesToDrop / this.sampleRate).toFixed(1)}s, retained newest ${event.retainedDurationSec.toFixed(1)}s`);
+    this.onOutageTrim?.(event);
+  }
+
+  private dropOldestSamples(buffer: SpeakerBuffer, samplesToDrop: number): void {
+    let remaining = Math.min(samplesToDrop, buffer.totalSamples);
+    const dropped = remaining;
+    const retainedChunks: Float32Array[] = [];
+
+    for (const chunk of buffer.chunks) {
+      if (remaining >= chunk.length) {
+        remaining -= chunk.length;
+        continue;
+      }
+      if (remaining > 0) {
+        retainedChunks.push(chunk.subarray(remaining));
+        remaining = 0;
+      } else {
+        retainedChunks.push(chunk);
+      }
+    }
+
+    buffer.chunks = retainedChunks;
+    buffer.totalSamples -= dropped;
+    buffer.confirmedSamples = 0;
+    const droppedMs = Math.floor((dropped / this.sampleRate) * 1000);
+    buffer.windowStartMs += droppedMs;
+    buffer.bufferStartMs += droppedMs;
+  }
+
   /**
    * Full reset — discard everything. Used on speaker change and idle cleanup.
    */
@@ -550,9 +728,11 @@ export class SpeakerStreamManager {
     buffer.confirmCount = 0;
     buffer.lastWords = [];
     buffer.inFlight = false;
-    buffer.windowStartMs = Date.now();
-    buffer.bufferStartMs = Date.now();
-    buffer.lastAudioTimestamp = Date.now();
+    buffer.activeSubmissionId = null;
+    const now = this.now();
+    buffer.windowStartMs = now;
+    buffer.bufferStartMs = now;
+    buffer.lastAudioTimestamp = now;
     buffer.idleSubmitted = false;
     buffer.carryForwardSamples = 0;
     buffer.generation++;

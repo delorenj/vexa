@@ -24,9 +24,14 @@ import { ensureBrowserDataDir, syncBrowserDataFromS3, syncBrowserDataToS3, clean
 // HTTP imports removed - using unified callback service instead
 
 // Per-speaker transcription pipeline
-import { TranscriptionClient } from './services/transcription-client';
+import { TranscriptionClient, isTranscriptionUnavailableError } from './services/transcription-client';
 import { SegmentPublisher } from './services/segment-publisher';
-import { SpeakerStreamManager } from './services/speaker-streams';
+import { SpeakerStreamManager, SpeakerSubmissionContext } from './services/speaker-streams';
+import {
+  TeamsCaptionFallback,
+  TeamsCaptionFallbackBinding,
+  publishSessionEndAfterCaptionCleanup,
+} from './services/teams-caption-fallback';
 import { resolveSpeakerName, clearSpeakerNameCache, isTrackLocked, isNameTaken, reportTrackAudio, getLockedMapping } from './services/speaker-identity';
 import { SileroVAD } from './services/vad';
 import { isHallucination } from './services/hallucination-filter';
@@ -152,6 +157,8 @@ let transcriptionClient: TranscriptionClient | null = null;
 let segmentPublisher: SegmentPublisher | null = null;
 export function getSegmentPublisher(): SegmentPublisher | null { return segmentPublisher; }
 let speakerManager: SpeakerStreamManager | null = null;
+let teamsCaptionFallback: TeamsCaptionFallback | null = null;
+let teamsCaptionFallbackBinding: TeamsCaptionFallbackBinding | null = null;
 let vadModel: SileroVAD | null = null;
 /** Per-speaker VAD states for streaming mode (GMeet only) */
 import type { VadSpeakerState } from './services/vad';
@@ -1261,11 +1268,21 @@ async function initPerSpeakerPipeline(botConfig: BotConfig): Promise<boolean> {
   }
 
   const meetingId = botConfig.meeting_id;
+  const optionalEnvNumber = (name: string): number | undefined => {
+    const raw = process.env[name];
+    if (raw === undefined || raw.trim() === '') return undefined;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : undefined;
+  };
 
   try {
     transcriptionClient = new TranscriptionClient({
       serviceUrl: transcriptionServiceUrl,
       apiToken: botConfig.transcriptionServiceToken || process.env.TRANSCRIPTION_SERVICE_TOKEN,
+      maxRetries: optionalEnvNumber('TRANSCRIPTION_MAX_RETRIES'),
+      retryDelayMs: optionalEnvNumber('TRANSCRIPTION_RETRY_DELAY_MS'),
+      circuitFailureThreshold: optionalEnvNumber('TRANSCRIPTION_CIRCUIT_FAILURE_THRESHOLD'),
+      circuitCooldownMs: optionalEnvNumber('TRANSCRIPTION_CIRCUIT_COOLDOWN_MS'),
       maxSpeechDurationSec: process.env.MAX_SPEECH_DURATION_SEC ? parseFloat(process.env.MAX_SPEECH_DURATION_SEC) : undefined,
       minSilenceDurationMs: process.env.MIN_SILENCE_DURATION_MS ? parseInt(process.env.MIN_SILENCE_DURATION_MS) : 100,
     });
@@ -1306,9 +1323,33 @@ async function initPerSpeakerPipeline(botConfig: BotConfig): Promise<boolean> {
       confirmThreshold: 2,     // 2 consecutive matches — faster confirmation
       maxBufferDuration: 30,   // force-flush at 30s — matches Whisper training window
       idleTimeoutSec: 15,      // 15s idle → emit + reset
+      outageRetentionDurationSec: optionalEnvNumber('TRANSCRIPTION_OUTAGE_RETENTION_SEC') ?? 10,
+      canSubmit: () => transcriptionClient?.getReadiness().canAttempt ?? false,
     });
     // VAD gating moved to handlePerSpeakerAudioData entry (per-speaker streaming).
     // SpeakerStreamManager no longer does VAD — it only receives real speech.
+
+    lastCaptionSpeakerId = null;
+    captionEventLog.length = 0;
+    latestWhisperWords = [];
+    if (botConfig.platform === 'teams') {
+      const publisher = segmentPublisher;
+      const client = transcriptionClient;
+      const manager = speakerManager;
+      teamsCaptionFallback = new TeamsCaptionFallback({
+        sessionUid: publisher.sessionUid,
+        sessionStartMs: () => publisher.sessionStartMs,
+        publisher,
+        idleTimeoutMs: optionalEnvNumber('TEAMS_CAPTION_FALLBACK_IDLE_MS') ?? 2000,
+        language: () => currentLanguage,
+      });
+      teamsCaptionFallbackBinding = new TeamsCaptionFallbackBinding({
+        transcriptionClient: client,
+        speakerManager: manager,
+        fallback: teamsCaptionFallback,
+      });
+      log('[PerSpeaker] Teams caption fallback wired to ASR circuit state');
+    }
 
     // onSegmentReady: transcribe the buffer (called every submitInterval)
     // Does NOT publish — just transcribes and feeds result back for confirmation.
@@ -1337,7 +1378,12 @@ async function initPerSpeakerPipeline(botConfig: BotConfig): Promise<boolean> {
       telemetry.whisperSegmentCounts = [];
     }, 30000);
 
-    speakerManager.onSegmentReady = async (speakerId: string, speakerName: string, audioBuffer: Float32Array) => {
+    speakerManager.onSegmentReady = async (
+      speakerId: string,
+      speakerName: string,
+      audioBuffer: Float32Array,
+      submission: SpeakerSubmissionContext,
+    ) => {
       if (!transcriptionClient) return;
 
       // Language strategy:
@@ -1367,7 +1413,7 @@ async function initPerSpeakerPipeline(botConfig: BotConfig): Promise<boolean> {
           if (!lang && prob > 0 && prob < 0.3) {
             telemetry.segmentsDiscarded++;
             log(`[🚫 LOW CONFIDENCE] ${speakerName} | lang_prob=${prob.toFixed(2)} | "${result.text}" — discarded`);
-            speakerManager!.handleTranscriptionResult(speakerId, '');
+            speakerManager!.handleTranscriptionResult(speakerId, '', undefined, undefined, submission);
             return;
           }
 
@@ -1383,7 +1429,7 @@ async function initPerSpeakerPipeline(botConfig: BotConfig): Promise<boolean> {
             if (noSpeech > 0.5 && logProb < -0.7) {
               telemetry.segmentsDiscarded++;
               log(`[🚫 NO SPEECH] ${speakerName} | no_speech=${noSpeech.toFixed(2)} logprob=${logProb.toFixed(2)} | "${result.text}" — discarded`);
-              speakerManager!.handleTranscriptionResult(speakerId, '');
+              speakerManager!.handleTranscriptionResult(speakerId, '', undefined, undefined, submission);
               return;
             }
 
@@ -1391,7 +1437,7 @@ async function initPerSpeakerPipeline(botConfig: BotConfig): Promise<boolean> {
             if (logProb < -0.8 && duration < 2.0) {
               telemetry.segmentsDiscarded++;
               log(`[🚫 LOW QUALITY] ${speakerName} | logprob=${logProb.toFixed(2)} dur=${duration.toFixed(1)}s | "${result.text}" — discarded`);
-              speakerManager!.handleTranscriptionResult(speakerId, '');
+              speakerManager!.handleTranscriptionResult(speakerId, '', undefined, undefined, submission);
               return;
             }
 
@@ -1399,7 +1445,7 @@ async function initPerSpeakerPipeline(botConfig: BotConfig): Promise<boolean> {
             if (compression > 2.4) {
               telemetry.segmentsDiscarded++;
               log(`[🚫 REPETITIVE] ${speakerName} | compression=${compression.toFixed(1)} | "${result.text}" — discarded`);
-              speakerManager!.handleTranscriptionResult(speakerId, '');
+              speakerManager!.handleTranscriptionResult(speakerId, '', undefined, undefined, submission);
               return;
             }
           }
@@ -1407,7 +1453,7 @@ async function initPerSpeakerPipeline(botConfig: BotConfig): Promise<boolean> {
           // 3. Phrase-based hallucination filter
           if (isHallucination(result.text)) {
             log(`[🚫 HALLUCINATION] ${speakerName} | "${result.text}"`);
-            speakerManager!.handleTranscriptionResult(speakerId, '');
+            speakerManager!.handleTranscriptionResult(speakerId, '', undefined, undefined, submission);
             return;
           }
 
@@ -1428,7 +1474,17 @@ async function initPerSpeakerPipeline(botConfig: BotConfig): Promise<boolean> {
           const whisperSegs = result.segments?.map(s => ({
             text: s.text, start: s.start, end: s.end
           }));
-          speakerManager!.handleTranscriptionResult(speakerId, result.text, segEndSec, whisperSegs);
+          const accepted = speakerManager!.handleTranscriptionResult(
+            speakerId,
+            result.text,
+            segEndSec,
+            whisperSegs,
+            submission,
+          );
+          if (!accepted) {
+            log(`[PerSpeaker] Ignored stale ASR result for ${speakerName} after an audio reset boundary`);
+            return;
+          }
 
           // Publish batch: confirmed (collected by onSegmentConfirmed) + pending (current draft)
           if (segmentPublisher && result.text) {
@@ -1469,14 +1525,19 @@ async function initPerSpeakerPipeline(botConfig: BotConfig): Promise<boolean> {
             await segmentPublisher.publishTranscript(speakerName, speakerConfirmed, pending);
           }
         } else {
-          speakerManager!.handleTranscriptionResult(speakerId, '');
+          speakerManager!.handleTranscriptionResult(speakerId, '', undefined, undefined, submission);
         }
       } catch (err: any) {
         telemetry.whisperCalls++;
         telemetry.whisperFailures++;
         telemetry.totalWhisperMs += Date.now() - whisperStartMs;
-        log(`[❌ FAILED] ${speakerName}: ${err.message}`);
-        speakerManager!.handleTranscriptionResult(speakerId, '');
+        if (isTranscriptionUnavailableError(err)) {
+          log(`[⚠️ ASR UNAVAILABLE] ${speakerName}: ${err.message}`);
+          speakerManager!.handleTranscriptionUnavailable(speakerId, submission);
+        } else {
+          log(`[❌ FAILED] ${speakerName}: ${err.message}`);
+          speakerManager!.handleTranscriptionResult(speakerId, '', undefined, undefined, submission);
+        }
       }
     };
 
@@ -1780,14 +1841,32 @@ async function cleanupPerSpeakerPipeline(): Promise<void> {
     confirmedBatches = new Map();
   }
 
-  // Publish session_end and close Redis connections
+  // Flush native captions before session_end, then close Redis connections.
+  // The helper makes this ordering deterministic and testable.
   if (segmentPublisher) {
-    await segmentPublisher.publishSessionEnd();
-    await segmentPublisher.close();
+    const publisher = segmentPublisher;
+    await publishSessionEndAfterCaptionCleanup(
+      teamsCaptionFallbackBinding,
+      teamsCaptionFallback,
+      () => publisher.publishSessionEnd(),
+    );
+    teamsCaptionFallbackBinding = null;
+    teamsCaptionFallback = null;
+    await publisher.close();
     segmentPublisher = null;
+  } else if (teamsCaptionFallbackBinding) {
+    await teamsCaptionFallbackBinding.cleanup();
+    teamsCaptionFallbackBinding = null;
+    teamsCaptionFallback = null;
+  } else if (teamsCaptionFallback) {
+    await teamsCaptionFallback.cleanup();
+    teamsCaptionFallback = null;
   }
 
   transcriptionClient = null;
+  lastCaptionSpeakerId = null;
+  captionEventLog.length = 0;
+  latestWhisperWords = [];
   log('[PerSpeaker] Pipeline cleaned up');
 }
 
@@ -1838,6 +1917,7 @@ async function handleTeamsCaptionData(speakerName: string, captionText: string, 
   if (!segmentPublisher || !page || page.isClosed()) return;
 
   const speakerId = `teams-${speakerName.replace(/\s+/g, '_')}`;
+  teamsCaptionFallback?.handleCaption(speakerName, captionText, timestampMs);
 
   // When caption speaker changes, flush the PREVIOUS speaker's buffer immediately.
   // This prevents cross-speaker contamination — the old speaker's buffer gets emitted
@@ -1897,7 +1977,7 @@ export async function startPerSpeakerAudioCapture(pageToCaptureFrom: Page): Prom
     }
     try {
       await pageToCaptureFrom.exposeFunction('__vexaTeamsCaptionData', handleTeamsCaptionData);
-      log('[PerSpeaker] Teams caption callback exposed — caption text will be stored for reconciliation');
+      log('[PerSpeaker] Teams caption callback exposed — native text is coalesced during ASR outages');
     } catch (err: any) {
       if (!err.message.includes('has been already registered')) {
         log(`[PerSpeaker] Failed to expose Teams caption callback: ${err.message}`);
