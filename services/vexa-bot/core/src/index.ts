@@ -1533,6 +1533,11 @@ async function initPerSpeakerPipeline(botConfig: BotConfig): Promise<boolean> {
         telemetry.totalWhisperMs += Date.now() - whisperStartMs;
         if (isTranscriptionUnavailableError(err)) {
           log(`[⚠️ ASR UNAVAILABLE] ${speakerName}: ${err.message}`);
+          teamsCaptionFallback?.recoverFailedAsrCaption(
+            speakerName,
+            submission.audioStartMs,
+            submission.submittedAtMs,
+          );
           speakerManager!.handleTranscriptionUnavailable(speakerId, submission);
         } else {
           log(`[❌ FAILED] ${speakerName}: ${err.message}`);

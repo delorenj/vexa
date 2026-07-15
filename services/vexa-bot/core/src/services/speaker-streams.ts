@@ -55,6 +55,8 @@ interface SpeakerBuffer {
 export interface SpeakerSubmissionContext {
   generation: number;
   submissionId: number;
+  /** Wall-clock start of the unconfirmed audio represented by this request. */
+  audioStartMs: number;
   submittedAtMs: number;
 }
 
@@ -548,6 +550,7 @@ export class SpeakerStreamManager {
     const context: SpeakerSubmissionContext = {
       generation: buffer.generation,
       submissionId: this.nextSubmissionId++,
+      audioStartMs: buffer.windowStartMs + Math.floor((buffer.confirmedSamples / this.sampleRate) * 1000),
       submittedAtMs: this.now(),
     };
     buffer.activeSubmissionId = context.submissionId;

@@ -56,6 +56,13 @@ class TranscriptionNetworkError extends Error {
   }
 }
 
+class TranscriptionResponseError extends Error {
+  constructor() {
+    super('Transcription service returned an invalid response');
+    this.name = 'TranscriptionResponseError';
+  }
+}
+
 export interface TranscriptionWord {
   word: string;
   start: number;
@@ -223,7 +230,11 @@ export class TranscriptionClient {
         if (!isTransient) {
           // A non-transient HTTP response proves the service is reachable. It is
           // an ordinary request/quality failure, not an ASR outage signal.
-          if (permit.kind === 'half_open') this.closeCircuit('probe_reachable');
+          if (permit.kind === 'half_open') {
+            this.closeCircuit('probe_reachable');
+          } else if (this.circuitState === 'closed' && permit.epoch === this.circuitEpoch) {
+            this.transientFailureCount = 0;
+          }
           log(`[TranscriptionClient] Non-transient transcription failure: ${err.message}`);
           throw err;
         }
@@ -265,6 +276,7 @@ export class TranscriptionClient {
 
   private isTransientError(error: Error): boolean {
     if (error instanceof TranscriptionNetworkError) return true;
+    if (error instanceof TranscriptionResponseError) return true;
     if (error instanceof TranscriptionHttpError) {
       return [429, 500, 502, 503, 504].includes(error.statusCode);
     }
@@ -460,7 +472,15 @@ export class TranscriptionClient {
         throw new TranscriptionHttpError(response.status);
       }
 
-      const data = await response.json() as any;
+      let data: any;
+      try {
+        data = await response.json();
+      } catch {
+        throw new TranscriptionResponseError();
+      }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new TranscriptionResponseError();
+      }
 
       return {
         text: data.text || '',

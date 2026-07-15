@@ -169,6 +169,39 @@ test('network errors are transient but ordinary 4xx does not activate fallback',
   assert.equal(stateChanges, 0, 'non-transient 4xx cannot enable outage fallback');
 });
 
+test('reachable 4xx resets prior transient failures instead of opening on non-consecutive errors', async () => {
+  const statuses = [503, 400, 503];
+  const client = new TranscriptionClient({
+    serviceUrl: 'http://asr.invalid',
+    maxRetries: 0,
+    circuitFailureThreshold: 2,
+    fetchFn: (async () => jsonResponse(statuses.shift()!)) as typeof fetch,
+  });
+
+  await expectUnavailable(client.transcribe(new Float32Array(8)));
+  assert.equal(client.getReadiness().transientFailureCount, 1);
+  await assert.rejects(
+    client.transcribe(new Float32Array(8)),
+    error => error instanceof TranscriptionHttpError && error.statusCode === 400,
+  );
+  assert.equal(client.getReadiness().transientFailureCount, 0);
+  await expectUnavailable(client.transcribe(new Float32Array(8)));
+  assert.equal(client.getCircuitState(), 'closed');
+  assert.equal(client.getReadiness().transientFailureCount, 1);
+});
+
+test('malformed successful responses count as transient availability failures', async () => {
+  const client = new TranscriptionClient({
+    serviceUrl: 'http://asr.invalid',
+    maxRetries: 0,
+    circuitFailureThreshold: 1,
+    fetchFn: (async () => new Response('{not-json', { status: 200 })) as typeof fetch,
+  });
+
+  await expectUnavailable(client.transcribe(new Float32Array(8)));
+  assert.equal(client.getCircuitState(), 'open');
+});
+
 async function main(): Promise<void> {
   let passed = 0;
   for (const [name, fn] of tests) {

@@ -134,6 +134,35 @@ test('exact polling repeats do not postpone fake-timer idle finalization', async
   await fallback.waitForIdle();
   assert.equal(publisher.segments.length, 1);
   assert.equal(publisher.segments[0].text, 'unchanged');
+  assert.ok(
+    publisher.segments[0].end - publisher.segments[0].start >= 0.001,
+    'collector-persistable captions must never be zero length',
+  );
+  await fallback.cleanup();
+});
+
+test('seeds only a healthy-mode caption mapped to the failed ASR audio window', async () => {
+  const clock = new FakeClock();
+  clock.nowMs = 11000;
+  const publisher = new FakePublisher();
+  const fallback = createFallback(clock, publisher, 1000);
+
+  assert.equal(fallback.handleCaption('Alice', 'before request window', 10100), false);
+  assert.equal(fallback.handleCaption('Bob', 'failed request caption', 10500), false);
+  fallback.setEnabled(true);
+  assert.equal(
+    fallback.recoverFailedAsrCaption('Alice', 10200, 11000),
+    false,
+    'stale healthy caption is not replayed',
+  );
+  assert.equal(fallback.recoverFailedAsrCaption('Bob', 10200, 11000), true);
+  clock.advance(1000);
+  await fallback.waitForIdle();
+
+  assert.equal(publisher.segments.length, 1);
+  assert.equal(publisher.segments[0].speaker, 'Bob');
+  assert.equal(publisher.segments[0].text, 'failed request caption');
+  assert.ok(publisher.segments[0].end > publisher.segments[0].start);
   await fallback.cleanup();
 });
 

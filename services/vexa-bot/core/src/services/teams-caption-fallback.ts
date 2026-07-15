@@ -22,6 +22,12 @@ interface ActiveCaptionUtterance {
   endMs: number;
 }
 
+interface RecentCaption {
+  speaker: string;
+  text: string;
+  timestampMs: number;
+}
+
 export interface TeamsCaptionFallbackConfig {
   sessionUid: string;
   sessionStartMs: () => number;
@@ -54,6 +60,7 @@ export class TeamsCaptionFallback {
   private enabled = false;
   private cleanedUp = false;
   private sequence = 0;
+  private recentBySpeaker = new Map<string, RecentCaption>();
 
   constructor(config: TeamsCaptionFallbackConfig) {
     this.sessionUid = config.sessionUid;
@@ -83,12 +90,21 @@ export class TeamsCaptionFallback {
    * active. Exact repeats and stale prefix-shrinks return false.
    */
   handleCaption(speaker: string, captionText: string, timestampMs: number): boolean {
-    if (!this.isEnabled()) return false;
-
     const normalizedSpeaker = speaker.trim();
     const normalizedText = captionText.replace(/\s+/g, ' ').trim();
     if (!normalizedSpeaker || !normalizedText) return false;
     const safeTimestamp = Number.isFinite(timestampMs) ? timestampMs : this.now();
+    const recentKey = normalizedSpeaker.toLowerCase();
+    const previousRecent = this.recentBySpeaker.get(recentKey);
+    if (!previousRecent || previousRecent.text !== normalizedText) {
+      this.recentBySpeaker.set(recentKey, {
+        speaker: normalizedSpeaker,
+        text: normalizedText,
+        timestampMs: safeTimestamp,
+      });
+    }
+
+    if (!this.isEnabled()) return false;
 
     if (!this.active) {
       this.startUtterance(normalizedSpeaker, normalizedText, safeTimestamp);
@@ -124,6 +140,24 @@ export class TeamsCaptionFallback {
     return true;
   }
 
+  /**
+   * Recover the latest native caption only when it falls inside the exact
+   * unconfirmed audio request that failed. This closes the breaker-transition
+   * gap without replaying unrelated captions from healthy ASR traffic.
+   */
+  recoverFailedAsrCaption(
+    speaker: string,
+    audioStartMs: number,
+    submittedAtMs: number,
+  ): boolean {
+    if (!this.isEnabled() || this.active) return false;
+    const recent = this.recentBySpeaker.get(speaker.trim().toLowerCase());
+    if (!recent) return false;
+    if (recent.timestampMs < audioStartMs || recent.timestampMs > submittedAtMs) return false;
+    this.startUtterance(recent.speaker, recent.text, recent.timestampMs);
+    return true;
+  }
+
   async flush(): Promise<void> {
     this.finalizeActive('explicit_flush');
     await this.publishQueue;
@@ -142,6 +176,7 @@ export class TeamsCaptionFallback {
     }
     await this.publishQueue;
     this.active = null;
+    this.recentBySpeaker.clear();
   }
 
   private startUtterance(speaker: string, text: string, timestampMs: number): void {
@@ -178,7 +213,10 @@ export class TeamsCaptionFallback {
 
     const sessionStartMs = this.sessionStartMs();
     const startMs = Math.max(sessionStartMs, utterance.startMs);
-    const endMs = Math.max(startMs, utterance.endMs);
+    // The collector intentionally rejects segments shorter than 1ms. A single
+    // caption DOM event otherwise has identical start/end timestamps, so use
+    // finalization time and retain a small floor that is safely persistable.
+    const endMs = Math.max(startMs + 10, utterance.endMs, this.now());
     const segment: TranscriptionSegment = {
       speaker: utterance.speaker,
       text: utterance.text,
