@@ -245,11 +245,13 @@ export class TeamsCaptionFallback {
 
   private safeLanguage(): string {
     const raw = typeof this.language === 'function' ? this.language() : this.language;
-    if (!raw || raw.toLowerCase() === 'auto') return 'und';
+    // meeting-api accepts an empty language for auto/unknown, but rejects
+    // ISO-639's "und" pseudo-code. Keep caption fallback schema-valid.
+    if (!raw || raw.toLowerCase() === 'auto') return '';
     const normalized = raw.trim();
     return /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(normalized)
       ? normalized.toLowerCase()
-      : 'und';
+      : '';
   }
 }
 

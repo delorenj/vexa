@@ -110,7 +110,7 @@ test('deduplicates exact repeats, replaces prefix growth, and finalizes on speak
   assert.equal(alice.source, 'caption');
   assert.equal(alice.speaker_source, 'caption');
   assert.equal(alice.completed, true);
-  assert.equal(alice.language, 'und');
+  assert.equal(alice.language, '');
   assert.equal(alice.start, 0.1);
   assert.equal(alice.end, 0.2);
   assert.match(alice.segment_id!, /^caption:session-123:/);
