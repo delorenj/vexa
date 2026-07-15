@@ -41,6 +41,7 @@ from .collector.config import (
     CONSUMER_NAME,
     BACKGROUND_TASK_INTERVAL,
     IMMUTABILITY_THRESHOLD,
+    PENDING_HEALTH_SCAN_LIMIT,
     PENDING_MSG_TIMEOUT_MS,
     PENDING_RECLAIM_INTERVAL_SECONDS,
 )
@@ -265,7 +266,8 @@ async def health_collector():
             raise ValueError("Redis returned incomplete collector group metadata")
 
         pending_details = []
-        if pending_count:
+        scan_complete = pending_count <= PENDING_HEALTH_SCAN_LIMIT
+        if pending_count and scan_complete:
             pending_details = await rc.xpending_range(
                 name=REDIS_STREAM_NAME,
                 groupname=REDIS_CONSUMER_GROUP,
@@ -279,11 +281,12 @@ async def health_collector():
             if isinstance(detail, dict)
             and (pending := normalize_pending_message(detail)) is not None
         ]
-        if pending_count and not pending_entries:
+        if pending_count and scan_complete and not pending_entries:
             raise ValueError("Redis returned unusable pending metadata")
-        oldest_pending_idle_ms = max(
-            (pending.idle_ms for pending in pending_entries),
-            default=0,
+        oldest_pending_idle_ms = (
+            max((pending.idle_ms for pending in pending_entries), default=0)
+            if scan_complete
+            else None
         )
 
         consumers = await rc.xinfo_consumers(REDIS_STREAM_NAME, REDIS_CONSUMER_GROUP)
@@ -304,7 +307,8 @@ async def health_collector():
         status_code = (
             503
             if (
-                oldest_pending_idle_ms > PENDING_MSG_TIMEOUT_MS
+                not scan_complete
+                or oldest_pending_idle_ms > PENDING_MSG_TIMEOUT_MS
                 or (lag > 100 and max_consumer_idle_ms > 60_000)
             )
             else 200

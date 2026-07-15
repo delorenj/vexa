@@ -16,6 +16,9 @@ PENDING_RECLAIM_INTERVAL_SECONDS = max(
 PENDING_RECLAIM_BATCH_SIZE = max(
     1, int(os.environ.get("PENDING_RECLAIM_BATCH_SIZE", "100"))
 )
+PENDING_HEALTH_SCAN_LIMIT = max(
+    1, int(os.environ.get("PENDING_HEALTH_SCAN_LIMIT", "10000"))
+)
 
 # Configuration for Speaker Events Stream (NEW)
 REDIS_SPEAKER_EVENTS_STREAM_NAME = os.environ.get("REDIS_SPEAKER_EVENTS_STREAM_NAME", "speaker_events_relative")

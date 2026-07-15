@@ -856,16 +856,19 @@ class OutputHealth:
             self._error("asr", exc)
 
         try:
-            self.ensure_collector()
-        except Exception as exc:
-            failed = True
-            self._error("collector", exc)
-
-        try:
             self.ensure_storage()
         except Exception as exc:
             failed = True
             self._error("storage", exc)
+
+        # Storage owns the safe meeting-api start/repair path. Probe the
+        # collector afterward so a stopped consumer can recover and prove its
+        # real Redis output in this same invocation.
+        try:
+            self.ensure_collector()
+        except Exception as exc:
+            failed = True
+            self._error("collector", exc)
 
         self._status("overall", "failed" if failed else "healthy")
         return 1 if failed else 0

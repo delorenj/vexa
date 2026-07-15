@@ -30,11 +30,13 @@ class TestConfigDefaults:
 
     def test_pending_msg_timeout_positive(self):
         from meeting_api.collector.config import (
+            PENDING_HEALTH_SCAN_LIMIT,
             PENDING_MSG_TIMEOUT_MS,
             PENDING_RECLAIM_BATCH_SIZE,
             PENDING_RECLAIM_INTERVAL_SECONDS,
         )
 
+        assert PENDING_HEALTH_SCAN_LIMIT > 0
         assert PENDING_MSG_TIMEOUT_MS > 0
         assert PENDING_RECLAIM_BATCH_SIZE > 0
         assert PENDING_RECLAIM_INTERVAL_SECONDS > 0

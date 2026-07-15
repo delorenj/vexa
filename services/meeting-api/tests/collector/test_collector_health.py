@@ -5,7 +5,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from meeting_api.collector.config import PENDING_MSG_TIMEOUT_MS
+from meeting_api.collector.config import (
+    PENDING_HEALTH_SCAN_LIMIT,
+    PENDING_MSG_TIMEOUT_MS,
+)
 from meeting_api.main import app, health_collector
 
 EXPECTED_KEYS = {
@@ -129,3 +132,29 @@ async def test_redis_inspection_error_is_safe_503_with_stable_shape(set_health_r
     assert all(
         value is None for key, value in payload.items() if key != "stale_threshold_ms"
     )
+
+
+@pytest.mark.asyncio
+async def test_excessive_pending_backlog_fails_closed_without_unbounded_scan(
+    set_health_redis,
+):
+    redis_c = AsyncMock()
+    redis_c.xinfo_groups.return_value = [
+        {
+            "name": "collector_group",
+            "lag": 0,
+            "pending": PENDING_HEALTH_SCAN_LIMIT + 1,
+        }
+    ]
+    redis_c.xinfo_consumers.return_value = [
+        {"name": "collector-main", "idle": 100}
+    ]
+    set_health_redis(redis_c)
+
+    response = await health_collector()
+    payload = response_payload(response)
+
+    assert response.status_code == 503
+    assert payload["pending_count"] == PENDING_HEALTH_SCAN_LIMIT + 1
+    assert payload["oldest_pending_idle_ms"] is None
+    redis_c.xpending_range.assert_not_awaited()

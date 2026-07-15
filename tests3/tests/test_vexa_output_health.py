@@ -238,6 +238,21 @@ class OutputHealthTests(unittest.TestCase):
         self.assertEqual(self.run_health(runner, FakeAsrProbe([True])), 1)
         self.assertEqual(runner.collector_calls, 1)
 
+    def test_storage_starts_stopped_meeting_api_before_collector_probe(self):
+        runner = FakeRunner()
+        runner.states["meeting-c"] = {"Status": "exited"}
+
+        self.assertEqual(self.run_health(runner, FakeAsrProbe([True])), 0)
+        self.assertEqual(runner.compose_calls, 1)
+        self.assertEqual(runner.collector_calls, 1)
+        programs = [
+            value
+            for value in runner.inputs
+            if "storage-canary" in value or "run_collector_canary_probe" in value
+        ]
+        self.assertIn("storage-canary", programs[0])
+        self.assertIn("run_collector_canary_probe", programs[-1])
+
     def test_collector_probe_uses_safe_argv_and_stdin_boundary(self):
         config = dataclasses.replace(make_config(), asr_token="do-not-expose-secret")
         runner = FakeRunner()
