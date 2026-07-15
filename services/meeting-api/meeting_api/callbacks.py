@@ -88,9 +88,9 @@ async def _classify_stopped_exit(
     # When the user issues DELETE, meetings.py sets `meeting.data.stop_requested
     # = True`. We honor that as the canonical signal for "user intent" and
     # always route to COMPLETED, preserving the requested completion_reason
-    # (typically STOPPED_BEFORE_ADMISSION) for analytics. Mirrors how
-    # AWAITING_ADMISSION_TIMEOUT (system-initiated) routes COMPLETED — both
-    # are "the bot didn't get into the meeting" but the source matters.
+    # (typically STOPPED_BEFORE_ADMISSION) for analytics. System-initiated
+    # admission failures are handled below: both mean the
+    # bot did not get into the meeting, but only explicit user intent completes.
     user_initiated_stop = bool(
         meeting.data and isinstance(meeting.data, dict)
         and meeting.data.get("stop_requested")
@@ -325,14 +325,24 @@ async def bot_exit_callback(
                     "re-trigger). error_class=%s error=%s",
                     meeting.id, type(fin_err).__name__, str(fin_err)[:200],
                 )
+            target_status, classified_reason = await _classify_stopped_exit(
+                meeting, db, provided_reason
+            )
+            meta["pack_j_classification"] = classified_reason.value
+            logger.info(
+                f"Exit callback: session {session_uid} exit_code=0 "
+                f"from {meeting.status} — Pack J classified as {target_status.value} "
+                f"reason={classified_reason.value} "
+                f"(bot-reported: {provided_reason.value})"
+            )
             success = await update_meeting_status(
-                meeting, MeetingStatus.COMPLETED, db,
-                completion_reason=provided_reason,
+                meeting, target_status, db,
+                completion_reason=classified_reason,
                 error_details=payload.error_details if isinstance(payload.error_details, str) else (json.dumps(payload.error_details) if payload.error_details else None),
                 transition_reason=payload.reason,
                 transition_metadata=meta,
             )
-            new_status = MeetingStatus.COMPLETED.value if success else None
+            new_status = target_status.value if success else None
         elif meeting.status == MeetingStatus.STOPPING.value:
             # Meeting was in stopping state — user requested stop.
             # v0.10.5 Pack J — apply data-driven classification rule (#255).
@@ -737,7 +747,7 @@ async def bot_status_change_callback(
 
     if new_status == MeetingStatus.COMPLETED:
         # Check pending_completion_reason (set by scheduler timeout) — overrides bot-reported reason
-        effective_reason = payload.completion_reason
+        effective_reason = payload.completion_reason or MeetingCompletionReason.STOPPED
         pending = (meeting.data or {}).get("pending_completion_reason") if isinstance(meeting.data, dict) else None
         if pending:
             try:
@@ -745,39 +755,20 @@ async def bot_status_change_callback(
             except ValueError:
                 pass
 
-        # v0.10.5 Pack J — apply data-driven classification rule (#255 silent class).
-        #
-        # 2026-04-27 live-validation finding (meeting 26): when the bot self-
-        # reports new_status=COMPLETED via status_change while in STOPPING
-        # state, this handler previously set status='completed' directly with
-        # the bot-reported reason — bypassing Pack J's classifier entirely.
-        # Result: a meeting that was active 6+ min with transcribe_enabled
-        # and 0 transcription segments was marked `completed` instead of
-        # `failed/stopped_with_no_audio`. Same silent class as the
-        # exit_callback STOPPING branch (callbacks.py:236).
-        #
-        # Fix: when transitioning STOPPING → COMPLETED (or active → COMPLETED
-        # with a stoppable bot-reported reason), apply Pack J's classifier so
-        # the same data-driven rules govern both callback paths. The
-        # exit_callback STOPPING branch and the status_change STOPPING→
-        # COMPLETED branch now produce identical classifications for
-        # identical inputs.
-        target_status = MeetingStatus.COMPLETED
-        classified_reason = effective_reason
-        if (
-            meeting.status == MeetingStatus.STOPPING.value
-            and effective_reason is not None
-        ):
-            target_status, classified_reason = await _classify_stopped_exit(
-                meeting, db, effective_reason
-            )
-            logger.info(
-                f"Pack J (status_change path): meeting {meeting.id} "
-                f"STOPPING→{target_status.value} reason={classified_reason.value} "
-                f"(bot-reported: {effective_reason.value})"
-            )
+        # Every proposed COMPLETED transition uses the same classifier as the
+        # exit callback. Restricting this to STOPPING let awaiting-admission
+        # timeouts and active zero-output meetings bypass the terminal policy.
+        target_status, classified_reason = await _classify_stopped_exit(
+            meeting, db, effective_reason
+        )
+        logger.info(
+            f"Pack J (status_change path): meeting {meeting.id} "
+            f"{meeting.status}→{target_status.value} reason={classified_reason.value} "
+            f"(bot-reported: {effective_reason.value})"
+        )
 
         success = await update_meeting_status(meeting, target_status, db, completion_reason=classified_reason)
+        new_status = target_status
         if success:
             meeting.end_time = datetime.utcnow()
             if payload.speaker_events:

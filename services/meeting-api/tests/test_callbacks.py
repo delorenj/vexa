@@ -5,7 +5,7 @@ These endpoints are the wire protocol between vexa-bot containers and meeting-ap
 """
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -49,11 +49,19 @@ class TestExitCallback:
 
     @pytest.mark.asyncio
     async def test_exit_code_0_completes_meeting(self, client, mock_db, mock_redis):
-        """Exit code 0 → meeting status COMPLETED."""
-        meeting = make_meeting(status=MeetingStatus.ACTIVE.value, user_id=TEST_USER_ID)
+        """Exit code 0 on a legitimate short meeting → COMPLETED."""
+        meeting = make_meeting(
+            status=MeetingStatus.ACTIVE.value,
+            user_id=TEST_USER_ID,
+            start_time=datetime.utcnow(),
+            data={
+                "transcribe_enabled": True,
+                "status_transition": [{"to": MeetingStatus.ACTIVE.value}],
+            },
+        )
 
         with _patch_find_meeting(meeting):
-            with patch("meeting_api.callbacks.update_meeting_status", new_callable=AsyncMock, return_value=True):
+            with patch("meeting_api.callbacks.update_meeting_status", new_callable=AsyncMock, return_value=True) as mock_update:
                 with patch("meeting_api.callbacks.publish_meeting_status_change", new_callable=AsyncMock):
                     with patch("meeting_api.callbacks.run_all_tasks", new_callable=AsyncMock):
                         resp = await client.post("/bots/internal/callback/exited", json={
@@ -65,6 +73,122 @@ class TestExitCallback:
         data = resp.json()
         assert data["status"] == "callback processed"
         assert data["meeting_id"] == TEST_MEETING_ID
+        mock_update.assert_called_once()
+        assert mock_update.call_args.args[1] == MeetingStatus.COMPLETED
+        assert mock_update.call_args.kwargs["completion_reason"] == MeetingCompletionReason.STOPPED
+
+    @pytest.mark.asyncio
+    async def test_exit_code_0_admission_timeout_fails(self, client, mock_db, mock_redis):
+        """Zero exit while awaiting admission must not hide an admission timeout."""
+        meeting = make_meeting(
+            status=MeetingStatus.AWAITING_ADMISSION.value,
+            data={
+                "status_transition": [
+                    {"from": "joining", "to": MeetingStatus.AWAITING_ADMISSION.value},
+                ],
+            },
+        )
+
+        with _patch_find_meeting(meeting):
+            with patch("meeting_api.callbacks.update_meeting_status", new_callable=AsyncMock, return_value=True) as mock_update:
+                with patch("meeting_api.callbacks.publish_meeting_status_change", new_callable=AsyncMock):
+                    with patch("meeting_api.callbacks.run_all_tasks", new_callable=AsyncMock):
+                        resp = await client.post("/bots/internal/callback/exited", json={
+                            "connection_id": TEST_SESSION_UID,
+                            "exit_code": 0,
+                            "completion_reason": "awaiting_admission_timeout",
+                        })
+
+        assert resp.status_code == 200
+        mock_update.assert_called_once()
+        assert mock_update.call_args.args[1] == MeetingStatus.FAILED
+        assert (
+            mock_update.call_args.kwargs["completion_reason"]
+            == MeetingCompletionReason.AWAITING_ADMISSION_TIMEOUT
+        )
+
+    @pytest.mark.asyncio
+    async def test_exit_code_0_long_active_zero_output_fails(self, client, mock_db, mock_redis):
+        """Zero exit after a long transcribe-enabled meeting with no output → FAILED."""
+        meeting = make_meeting(
+            status=MeetingStatus.ACTIVE.value,
+            start_time=datetime.utcnow() - timedelta(minutes=30),
+            data={
+                "transcribe_enabled": True,
+                "status_transition": [{"to": MeetingStatus.ACTIVE.value}],
+            },
+        )
+        mock_db.execute = AsyncMock(return_value=MockResult(scalar_value=0))
+
+        with _patch_find_meeting(meeting):
+            with patch("meeting_api.callbacks.update_meeting_status", new_callable=AsyncMock, return_value=True) as mock_update:
+                with patch("meeting_api.callbacks.publish_meeting_status_change", new_callable=AsyncMock):
+                    with patch("meeting_api.callbacks.run_all_tasks", new_callable=AsyncMock):
+                        resp = await client.post("/bots/internal/callback/exited", json={
+                            "connection_id": TEST_SESSION_UID,
+                            "exit_code": 0,
+                        })
+
+        assert resp.status_code == 200
+        mock_update.assert_called_once()
+        assert mock_update.call_args.args[1] == MeetingStatus.FAILED
+        assert (
+            mock_update.call_args.kwargs["completion_reason"]
+            == MeetingCompletionReason.STOPPED_WITH_NO_AUDIO
+        )
+
+    @pytest.mark.asyncio
+    async def test_exit_code_0_active_with_segments_completes(self, client, mock_db, mock_redis):
+        """Zero exit after a long active meeting with persisted segments → COMPLETED."""
+        meeting = make_meeting(
+            status=MeetingStatus.ACTIVE.value,
+            start_time=datetime.utcnow() - timedelta(minutes=30),
+            data={
+                "transcribe_enabled": True,
+                "status_transition": [{"to": MeetingStatus.ACTIVE.value}],
+            },
+        )
+        mock_db.execute = AsyncMock(return_value=MockResult(scalar_value=3))
+
+        with _patch_find_meeting(meeting):
+            with patch("meeting_api.callbacks.update_meeting_status", new_callable=AsyncMock, return_value=True) as mock_update:
+                with patch("meeting_api.callbacks.publish_meeting_status_change", new_callable=AsyncMock):
+                    with patch("meeting_api.callbacks.run_all_tasks", new_callable=AsyncMock):
+                        resp = await client.post("/bots/internal/callback/exited", json={
+                            "connection_id": TEST_SESSION_UID,
+                            "exit_code": 0,
+                        })
+
+        assert resp.status_code == 200
+        mock_update.assert_called_once()
+        assert mock_update.call_args.args[1] == MeetingStatus.COMPLETED
+        assert mock_update.call_args.kwargs["completion_reason"] == MeetingCompletionReason.STOPPED
+
+    @pytest.mark.asyncio
+    async def test_exit_code_0_explicit_user_stop_remains_completed(self, client, mock_db, mock_redis):
+        """The canonical stop_requested flag preserves intentional user stops."""
+        meeting = make_meeting(
+            status=MeetingStatus.AWAITING_ADMISSION.value,
+            data={"stop_requested": True},
+        )
+
+        with _patch_find_meeting(meeting):
+            with patch("meeting_api.callbacks.update_meeting_status", new_callable=AsyncMock, return_value=True) as mock_update:
+                with patch("meeting_api.callbacks.publish_meeting_status_change", new_callable=AsyncMock):
+                    with patch("meeting_api.callbacks.run_all_tasks", new_callable=AsyncMock):
+                        resp = await client.post("/bots/internal/callback/exited", json={
+                            "connection_id": TEST_SESSION_UID,
+                            "exit_code": 0,
+                            "completion_reason": "stopped_before_admission",
+                        })
+
+        assert resp.status_code == 200
+        mock_update.assert_called_once()
+        assert mock_update.call_args.args[1] == MeetingStatus.COMPLETED
+        assert (
+            mock_update.call_args.kwargs["completion_reason"]
+            == MeetingCompletionReason.STOPPED_BEFORE_ADMISSION
+        )
 
     @pytest.mark.asyncio
     async def test_exit_code_nonzero_fails_meeting(self, client, mock_db, mock_redis):
@@ -400,11 +524,15 @@ class TestStatusChangeCallback:
     @pytest.mark.asyncio
     async def test_completed_status_sets_end_time(self, client, mock_db, mock_redis):
         """COMPLETED status → sets end_time, triggers post-meeting."""
-        meeting = make_meeting(status=MeetingStatus.ACTIVE.value)
+        meeting = make_meeting(
+            status=MeetingStatus.ACTIVE.value,
+            start_time=datetime.utcnow(),
+            data={"status_transition": [{"to": MeetingStatus.ACTIVE.value}]},
+        )
 
         with _patch_find_meeting(meeting):
             with _patch_flag_modified():
-                with patch("meeting_api.callbacks.update_meeting_status", new_callable=AsyncMock, return_value=True):
+                with patch("meeting_api.callbacks.update_meeting_status", new_callable=AsyncMock, return_value=True) as mock_update:
                     with patch("meeting_api.callbacks.publish_meeting_status_change", new_callable=AsyncMock):
                         with patch("meeting_api.callbacks.schedule_status_webhook_task", new_callable=AsyncMock):
                             with patch("meeting_api.callbacks.run_all_tasks", new_callable=AsyncMock):
@@ -416,6 +544,76 @@ class TestStatusChangeCallback:
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "processed"
+        mock_update.assert_called_once()
+        assert mock_update.call_args.args[1] == MeetingStatus.COMPLETED
+        assert mock_update.call_args.kwargs["completion_reason"] == MeetingCompletionReason.STOPPED
+
+    @pytest.mark.asyncio
+    async def test_completed_status_admission_timeout_fails(self, client, mock_db, mock_redis):
+        """A proposed completed status cannot hide an admission timeout."""
+        meeting = make_meeting(
+            status=MeetingStatus.AWAITING_ADMISSION.value,
+            data={
+                "status_transition": [
+                    {"from": "joining", "to": MeetingStatus.AWAITING_ADMISSION.value},
+                ],
+            },
+        )
+
+        with _patch_find_meeting(meeting):
+            with _patch_flag_modified():
+                with patch("meeting_api.callbacks.update_meeting_status", new_callable=AsyncMock, return_value=True) as mock_update:
+                    with patch("meeting_api.callbacks.publish_meeting_status_change", new_callable=AsyncMock) as mock_publish:
+                        with patch("meeting_api.callbacks.schedule_status_webhook_task", new_callable=AsyncMock) as mock_webhook:
+                            with patch("meeting_api.callbacks.run_all_tasks", new_callable=AsyncMock):
+                                resp = await client.post("/bots/internal/callback/status_change", json={
+                                    "connection_id": TEST_SESSION_UID,
+                                    "status": "completed",
+                                    "completion_reason": "awaiting_admission_timeout",
+                                })
+
+        assert resp.status_code == 200
+        mock_update.assert_called_once()
+        assert mock_update.call_args.args[1] == MeetingStatus.FAILED
+        assert (
+            mock_update.call_args.kwargs["completion_reason"]
+            == MeetingCompletionReason.AWAITING_ADMISSION_TIMEOUT
+        )
+        assert mock_publish.call_args.args[1] == MeetingStatus.FAILED.value
+        assert mock_webhook.call_args.kwargs["new_status"] == MeetingStatus.FAILED.value
+
+    @pytest.mark.asyncio
+    async def test_completed_status_long_active_zero_output_fails(self, client, mock_db, mock_redis):
+        """A proposed completed status after a long zero-output meeting → FAILED."""
+        meeting = make_meeting(
+            status=MeetingStatus.ACTIVE.value,
+            start_time=datetime.utcnow() - timedelta(minutes=30),
+            data={
+                "transcribe_enabled": True,
+                "status_transition": [{"to": MeetingStatus.ACTIVE.value}],
+            },
+        )
+        mock_db.execute = AsyncMock(return_value=MockResult(scalar_value=0))
+
+        with _patch_find_meeting(meeting):
+            with _patch_flag_modified():
+                with patch("meeting_api.callbacks.update_meeting_status", new_callable=AsyncMock, return_value=True) as mock_update:
+                    with patch("meeting_api.callbacks.publish_meeting_status_change", new_callable=AsyncMock) as mock_publish:
+                        with patch("meeting_api.callbacks.schedule_status_webhook_task", new_callable=AsyncMock):
+                            with patch("meeting_api.callbacks.run_all_tasks", new_callable=AsyncMock):
+                                resp = await client.post("/bots/internal/callback/status_change", json={
+                                    "connection_id": TEST_SESSION_UID,
+                                    "status": "completed",
+                                })
+
+        assert resp.status_code == 200
+        mock_update.assert_called_once()
+        assert mock_update.call_args.args[1] == MeetingStatus.FAILED
+        assert (
+            mock_update.call_args.kwargs["completion_reason"]
+            == MeetingCompletionReason.STOPPED_WITH_NO_AUDIO
+        )
+        assert mock_publish.call_args.args[1] == MeetingStatus.FAILED.value
 
     @pytest.mark.asyncio
     async def test_failed_status_stores_error(self, client, mock_db, mock_redis):
@@ -510,8 +708,8 @@ class TestStatusChangeCallback:
 
         with _patch_find_meeting(meeting):
             with _patch_flag_modified():
-                with patch("meeting_api.callbacks.update_meeting_status", new_callable=AsyncMock, return_value=True):
-                    with patch("meeting_api.callbacks.publish_meeting_status_change", new_callable=AsyncMock):
+                with patch("meeting_api.callbacks.update_meeting_status", new_callable=AsyncMock, return_value=True) as mock_update:
+                    with patch("meeting_api.callbacks.publish_meeting_status_change", new_callable=AsyncMock) as mock_publish:
                         with patch("meeting_api.callbacks.schedule_status_webhook_task", new_callable=AsyncMock):
                             with patch("meeting_api.callbacks.run_all_tasks", new_callable=AsyncMock):
                                 resp = await client.post("/bots/internal/callback/status_change", json={
@@ -521,6 +719,10 @@ class TestStatusChangeCallback:
 
         assert resp.status_code == 200
         assert resp.json()["status"] == "processed"
+        mock_update.assert_called_once()
+        assert mock_update.call_args.args[1] == MeetingStatus.COMPLETED
+        assert mock_update.call_args.kwargs["completion_reason"] == MeetingCompletionReason.STOPPED
+        assert mock_publish.call_args.args[1] == MeetingStatus.COMPLETED.value
 
     @pytest.mark.asyncio
     async def test_status_change_not_found(self, client, mock_db, mock_redis):
@@ -576,7 +778,6 @@ class TestFM001ClassifierCoverage:
             },
         )
         # Simulate >30s active + segments > 0
-        from datetime import timedelta
         meeting.start_time = datetime.utcnow() - timedelta(minutes=30)
 
         with _patch_find_meeting(meeting):
@@ -682,7 +883,6 @@ class TestFM001ClassifierCoverage:
 #   pre-active statuses (server didn't actually derive; just defaulted).
 
 
-from datetime import timedelta
 from meeting_api.callbacks import (
     _classify_stopped_exit,
     _failure_stage_from_status,
@@ -847,6 +1047,25 @@ class TestFM002ClassifierExhaustive:
         assert returned_reason == MeetingCompletionReason.STOPPED_WITH_NO_AUDIO, (
             f"FM-002 regression: long-meeting + 0 segments should narrow to STOPPED_WITH_NO_AUDIO, got {returned_reason}"
         )
+
+    @pytest.mark.asyncio
+    async def test_stopped_long_transcription_disabled_meeting_completes(self, mock_db):
+        """Transcription-disabled meetings do not require transcript output to complete."""
+        meeting = make_meeting(
+            status=MeetingStatus.ACTIVE.value,
+            start_time=datetime.utcnow() - timedelta(minutes=30),
+            data={
+                "status_transition": [{"from": "joining", "to": "active"}],
+                "transcribe_enabled": False,
+            },
+        )
+
+        target_status, returned_reason = await _classify_stopped_exit(
+            meeting, mock_db, MeetingCompletionReason.STOPPED,
+        )
+
+        assert target_status == MeetingStatus.COMPLETED
+        assert returned_reason == MeetingCompletionReason.STOPPED
 
 
 class TestFM003FailureStageExhaustive:
