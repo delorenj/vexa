@@ -32,6 +32,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Optional, Protocol, Sequence
 
+DEFAULT_ASR_EXPECTED_TEXT = (
+    "Hello, this is a test of the transcription service. " "Can you hear me clearly?"
+)
+
 STORAGE_CANARY_PROGRAM = r"""import sys
 import uuid
 
@@ -241,7 +245,10 @@ class Config:
                 "VEXA_OUTPUT_ASR_TOKEN",
                 values.get("TRANSCRIPTION_SERVICE_TOKEN", ""),
             ),
-            asr_expected_text=value("VEXA_OUTPUT_ASR_EXPECTED_TEXT", ""),
+            asr_expected_text=value(
+                "VEXA_OUTPUT_ASR_EXPECTED_TEXT",
+                DEFAULT_ASR_EXPECTED_TEXT,
+            ),
             asr_min_words=max(1, int(value("VEXA_OUTPUT_ASR_MIN_WORDS", "3"))),
             asr_timeout_seconds=max(
                 1.0, float(value("VEXA_OUTPUT_ASR_TIMEOUT_SECONDS", "120"))

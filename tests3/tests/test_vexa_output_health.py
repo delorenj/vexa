@@ -156,7 +156,9 @@ def test_config():
         "VEXA_OUTPUT_WAIT_SECONDS": "0",
         "VEXA_OUTPUT_POLL_SECONDS": "0.1",
     }
-    return health.Config.from_env(env, ROOT)
+    config = health.Config.from_env(env, ROOT)
+    assert config.asr_expected_text == health.DEFAULT_ASR_EXPECTED_TEXT
+    return config
 
 
 class OutputHealthTests(unittest.TestCase):
