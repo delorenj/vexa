@@ -159,6 +159,7 @@ class Config:
     docker_bin: str
     python_bin: str
     compose_file: Path
+    compose_env_file: Path
     compose_project: str
     network_name: str
     minio_container: str
@@ -201,6 +202,9 @@ class Config:
                     "VEXA_OUTPUT_COMPOSE_FILE",
                     str(root / "deploy/compose/docker-compose.yml"),
                 )
+            ),
+            compose_env_file=Path(
+                value("VEXA_OUTPUT_COMPOSE_ENV_FILE", str(root / ".env"))
             ),
             compose_project=value("VEXA_OUTPUT_COMPOSE_PROJECT", "vexa"),
             network_name=value("VEXA_OUTPUT_NETWORK", "vexa-network"),
@@ -585,6 +589,8 @@ class OutputHealth:
             [
                 self.config.docker_bin,
                 "compose",
+                "--env-file",
+                str(self.config.compose_env_file),
                 "--project-name",
                 self.config.compose_project,
                 "--project-directory",

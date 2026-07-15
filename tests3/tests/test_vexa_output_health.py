@@ -145,6 +145,7 @@ def test_config():
     env = {
         "VEXA_OUTPUT_DOCKER_BIN": "docker",
         "VEXA_OUTPUT_PYTHON_BIN": "python3",
+        "VEXA_OUTPUT_COMPOSE_ENV_FILE": "/tmp/vexa-test.env",
         "VEXA_OUTPUT_COMPOSE_PROJECT": "project",
         "VEXA_OUTPUT_NETWORK": "net",
         "VEXA_OUTPUT_MINIO_CONTAINER": "minio-c",
@@ -240,6 +241,7 @@ class OutputHealthTests(unittest.TestCase):
         compose = next(command for command in runner.commands if "compose" in command)
         self.assertIn("--no-build", compose)
         self.assertIn("--no-recreate", compose)
+        self.assertEqual(compose[compose.index("--env-file") + 1], "/tmp/vexa-test.env")
         self.assertEqual(compose[-3:], ["minio", "minio-init", "meeting-api"])
 
     def test_storage_canary_failure_after_endpoint_repair_is_nonzero(self):
@@ -256,6 +258,7 @@ class OutputHealthTests(unittest.TestCase):
         config = test_config()
 
         self.assertEqual(config.compose_project, "project")
+        self.assertEqual(config.compose_env_file, Path("/tmp/vexa-test.env"))
         self.assertEqual(config.network_name, "net")
         self.assertEqual(config.minio_container, "minio-c")
         self.assertEqual(config.meeting_api_container, "meeting-c")
