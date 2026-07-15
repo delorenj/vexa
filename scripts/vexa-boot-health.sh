@@ -10,11 +10,8 @@
 #      is what keeps manual "Begin transcription" AND calendar auto-join working
 #      — runtime-api spawns that image on demand, so a missing image => every
 #      bot launch 500s with "Failed to start bot container".
-#   3. If the GPU is healthy, bring the local transcription stack up in the
-#      correct order (workers first, then restart the nginx LB so it resolves
-#      the worker upstreams instead of crash-looping). If the GPU is NOT ready
-#      (e.g. an NVIDIA driver/module mismatch still pending a reboot), skip
-#      transcription cleanly rather than leave the LB crash-looping.
+#   3. Prove the consumer-visible ASR and recording-storage outputs. The output
+#      health command performs narrow, one-shot repairs before failing closed.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,6 +22,7 @@ mkdir -p "$STATE_DIR"
 log() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$LOG"; }
 
 log "=== vexa-boot-health starting ==="
+result=0
 
 # 1. Wait for docker (up to ~90s).
 for i in $(seq 1 30); do
@@ -43,18 +41,18 @@ if "$REPO_ROOT/scripts/ensure-vexa-bot-image.sh" >>"$LOG" 2>&1; then
   log "bot image OK"
 else
   log "ERROR: ensure-vexa-bot-image failed (see log above)"
+  result=1
 fi
 
-# 3. Transcription — only when the GPU is actually usable.
-if nvidia-smi >/dev/null 2>&1; then
-  log "GPU healthy — bringing up local transcription stack..."
-  if python3 "$REPO_ROOT/scripts/transcription-startup.py" >>"$LOG" 2>&1; then
-    log "transcription bring-up completed"
-  else
-    log "WARN: transcription bring-up returned non-zero (see log above)"
-  fi
+# 3. Output canaries — real ASR audio through the LB and storage through the
+# meeting-api consumer's create_storage_client.
+log "checking ASR and recording-storage outputs..."
+if python3 "$REPO_ROOT/scripts/vexa-output-health.py" >>"$LOG" 2>&1; then
+  log "output health OK"
 else
-  log "GPU not usable (driver/module mismatch or reboot still pending) — SKIPPING transcription bring-up"
+  log "ERROR: output health failed"
+  result=1
 fi
 
-log "=== vexa-boot-health done ==="
+log "=== vexa-boot-health done (status=$result) ==="
+exit "$result"

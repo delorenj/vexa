@@ -1,0 +1,10 @@
+[Unit]
+Description=Vexa output health — prove and repair ASR plus recording storage
+Documentation=file:%h/code/vexa/scripts/vexa-output-health.py
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/code/vexa/scripts/vexa-output-health.py
+TimeoutStartSec=1800

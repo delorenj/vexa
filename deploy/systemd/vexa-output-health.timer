@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic Vexa consumer-visible ASR and recording-storage check
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=10min
+AccuracySec=1min
+Persistent=true
+Unit=vexa-output-health.service
+
+[Install]
+WantedBy=timers.target
