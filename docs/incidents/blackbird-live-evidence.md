@@ -120,8 +120,16 @@ normalizes each to one recording.
 For meetings 23/27/39, retained bot tails show capture had advanced to chunk
 sequences 127-129, 12-13, and 74-75 respectively. Each terminal retry received
 HTTP 500 with the safe response class `Failed to upload recording to storage`.
-There is no matching object or recording metadata. The deeper MinIO/network
-exception is not retained and remains `UNKNOWN`.
+There is no matching object or recording metadata. The historical server-side
+exception has rotated and remains `UNKNOWN`. After the July 15 reboot, however,
+the still-running MinIO container had no Docker network endpoint. From inside
+meeting-api, `minio` DNS and `MinIOStorageClient.list_objects()` both failed
+with a nested `NameResolutionError` / `EndpointConnectionError`, reproducing
+the same generic upload HTTP 500. Reconnecting MinIO to `vexa-network` with its
+`minio` alias immediately restored consumer access to all 344 objects and a
+dedicated upload/download/byte-compare/delete canary. This proves the current
+failure mechanism and is the strongest explanation for the historical 500s,
+but does not recreate the lost historical exception.
 
 ### ASR and persistence
 
@@ -134,8 +142,51 @@ exception is not retained and remains `UNKNOWN`.
 | 39 | Six terminal one-attempt requests: four nginx 502 and two 504 from 14:38:20-14:38:46. | Lb logs show upstream connect timeouts, upstreams temporarily disabled, then `no live upstreams`; neither worker handled a request; 0 PG rows. |
 
 Both workers' retained logs end with clean shutdown at about 00:10Z on July 15,
-more than 14 hours before meeting 39. They restarted only at 20:24Z. The actor
-or cause of the 00:10 stop is `UNKNOWN`.
+roughly 13 hours 50 minutes before meeting 39 started and more than 14 hours
+before its retained terminal ASR calls. They restarted only at 20:24Z. The host
+Docker journal maps the still-current worker container IDs to that stop and
+records `hasBeenManuallyStopped=true`, `daemonShuttingDown=false`, and
+`restart canceled` for both. Their `unless-stopped` policy therefore behaved as
+configured and left the workers down; this was not a daemon shutdown or an OOM
+restart loop. The Docker API, Compose, script, service, or person that initiated
+the stop remains `UNKNOWN`.
+
+### Teams caption recovery inventory
+
+The three joined-but-zero-output Teams rows retain JSON-encoded bot-log tails
+tagged with the `teams_caption` subsystem. No caption text is reproduced in
+this report. A read-only shape/count pass found:
+
+| Meeting | Caption-tagged log rows | Parseable speaker/text payloads | Conservative maximal utterances | Known truncation |
+|---:|---:|---:|---:|---:|
+| 23 | 44 | 28 | 9 | 0 |
+| 27 | 26 | 18 | 6 | 0 |
+| 39 | 20 | 12 | 7 | 1 |
+
+“Maximal” removes exact repeats and any shorter payload that is a strict prefix
+of a longer payload from the same speaker within ten seconds. Each retained
+timestamp falls inside its exact meeting/session interval and can therefore be
+anchored to the corresponding session UID. These are partial recovery sources,
+not complete recordings: retained bot logs are tail-limited, and meeting 39 has
+one maximal payload explicitly truncated by the bot's 80-character log limit.
+Raw rows must be archived before any idempotent backfill transaction.
+
+### Additional live collector backlog outside the 20-row matrix
+
+Redis `collector_group` has lag `0` but retains five transcription messages in
+its pending-entry list: three for meeting 8 and two for meeting 17, each idle
+for roughly 55-56 days with one delivery. `/readyz` returns 200 with three live
+tasks and `/health/collector` returns 200 because its rule only evaluates group
+lag plus consumer idle. The startup claimant also checks pending dictionaries
+for key `idle`, while the installed redis-py client exposes
+`time_since_delivered`; consequently none of these entries is selected.
+
+Meetings 8 and 17 already have 123 and 84 Postgres transcript rows, but all
+five pending segment-ID fingerprints are absent. Text fingerprints combined
+with start/end tolerances are also absent, so these are not duplicate IDs for
+already-persisted content. The messages are an additional recoverable source.
+They remain unacknowledged and unchanged; raw stream payloads must be archived
+before an idempotent backfill and reclaim repair.
 
 ## API, dashboard, WebSocket, and final delivery
 
@@ -161,8 +212,8 @@ or cause of the 00:10 stop is `UNKNOWN`.
 |---|---|
 | RTX 3090 | `PRESENT`, driver 580.159.03, 24,576 MiB total / 23,375 MiB used, 14% utilization. |
 | `vexaai/vexa-bot:latest` | `PRESENT`, image `7fb159b0294b`, created 2026-07-10T16:41:36Z. |
-| Vexa core | runtime-api, meeting-api, API gateway, and Postgres `running` + Docker `healthy`; MinIO running and successfully listed (no Docker healthcheck configured). |
-| Transcription | lb running; both workers `healthy`, model `large-v3-turbo`, device `cuda`; lb root HTTP 200. This is recovery after meeting 39, not evidence of health during it. |
+| Vexa core | runtime-api, meeting-api, API gateway, and Postgres `running` + Docker `healthy`; meeting-api lists 344 MinIO objects and its storage client passes an exact byte round-trip canary. |
+| Transcription | lb running; both workers `healthy`, model `large-v3-turbo`, device `cuda`; the repository WAV fixture returned the exact expected sentence, positive duration, and a non-empty segment through the live lb. This is recovery after meeting 39, not evidence of health during it. |
 | Guards | bot-image guard timer enabled/active; service results success. |
 
 ## Log coverage and confidence limits
