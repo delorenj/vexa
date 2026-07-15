@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Prove and, when safe, repair Vexa's ASR and recording output paths.
+"""Prove Vexa's collector output and prove/repair ASR and recording output.
 
 This command is intentionally idempotent and safe for a user-systemd timer:
 
 * healthy output paths perform canaries but no repair actions;
+* collector health traverses the real Redis consumer group and never restarts it;
 * ASR recovery is attempted at most once per invocation;
 * storage repair starts only the scoped Compose consumer services and changes
   the MinIO network endpoint only when it is missing or lacks alias ``minio``;
@@ -74,6 +75,50 @@ if failure_class is not None:
 print("storage-canary-ok")
 """
 
+COLLECTOR_CANARY_PROGRAM = r"""import json
+import sys
+
+from redis import Redis
+
+from meeting_api.collector.canary import run_collector_canary_probe
+from meeting_api.config import REDIS_URL
+
+settings = json.loads(__COLLECTOR_SETTINGS_JSON__)
+client = None
+failure_class = None
+
+try:
+    client = Redis.from_url(
+        REDIS_URL,
+        decode_responses=True,
+        socket_timeout=settings["timeout_seconds"] + 5.0,
+        socket_connect_timeout=5.0,
+    )
+    run_collector_canary_probe(
+        client,
+        stream=settings["stream"],
+        group=settings["group"],
+        timeout_seconds=settings["timeout_seconds"],
+        poll_seconds=settings["poll_seconds"],
+        ack_ttl_seconds=settings["ack_ttl_seconds"],
+    )
+except Exception as exc:
+    failure_class = type(exc).__name__
+finally:
+    if client is not None:
+        try:
+            client.close()
+        except Exception as exc:
+            if failure_class is None:
+                failure_class = type(exc).__name__
+
+if failure_class is not None:
+    print("collector-canary-error:" + failure_class)
+    sys.exit(1)
+
+print("collector-canary-ok")
+"""
+
 
 class OutputHealthError(RuntimeError):
     """Base class whose type name is safe to emit in status logs."""
@@ -104,6 +149,14 @@ class StorageCanaryError(OutputHealthError):
 
 
 class StorageOutputUnhealthy(OutputHealthError):
+    pass
+
+
+class CollectorCanaryError(OutputHealthError):
+    pass
+
+
+class CollectorOutputUnhealthy(OutputHealthError):
     pass
 
 
@@ -168,6 +221,11 @@ class Config:
     network_name: str
     minio_container: str
     meeting_api_container: str
+    collector_stream: str
+    collector_group: str
+    collector_timeout_seconds: float
+    collector_poll_seconds: float
+    collector_ack_ttl_seconds: int
     worker_containers: tuple[str, str]
     lb_container: str
     minio_service: str
@@ -216,6 +274,31 @@ class Config:
             meeting_api_container=value(
                 "VEXA_OUTPUT_MEETING_API_CONTAINER", "vexa-meeting-api-1"
             ),
+            collector_stream=value(
+                "VEXA_OUTPUT_COLLECTOR_STREAM", "transcription_segments"
+            ),
+            collector_group=value("VEXA_OUTPUT_COLLECTOR_GROUP", "collector_group"),
+            collector_timeout_seconds=min(
+                120.0,
+                max(
+                    1.0,
+                    float(value("VEXA_OUTPUT_COLLECTOR_TIMEOUT_SECONDS", "20")),
+                ),
+            ),
+            collector_poll_seconds=min(
+                5.0,
+                max(
+                    0.05,
+                    float(value("VEXA_OUTPUT_COLLECTOR_POLL_SECONDS", "0.25")),
+                ),
+            ),
+            collector_ack_ttl_seconds=min(
+                300,
+                max(
+                    1,
+                    int(value("VEXA_OUTPUT_COLLECTOR_ACK_TTL_SECONDS", "60")),
+                ),
+            ),
             worker_containers=(
                 value("VEXA_OUTPUT_WORKER_1_CONTAINER", "transcription-worker-1"),
                 value("VEXA_OUTPUT_WORKER_2_CONTAINER", "transcription-worker-2"),
@@ -259,6 +342,26 @@ class Config:
                 1.0, float(value("VEXA_OUTPUT_COMMAND_TIMEOUT_SECONDS", "900"))
             ),
         )
+
+
+def build_collector_canary_program(config: Config) -> str:
+    """Build stdin-only probe source without embedding credentials or tokens."""
+
+    settings = json.dumps(
+        {
+            "stream": config.collector_stream,
+            "group": config.collector_group,
+            "timeout_seconds": config.collector_timeout_seconds,
+            "poll_seconds": config.collector_poll_seconds,
+            "ack_ttl_seconds": config.collector_ack_ttl_seconds,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return COLLECTOR_CANARY_PROGRAM.replace(
+        "__COLLECTOR_SETTINGS_JSON__",
+        repr(settings),
+    )
 
 
 class AsrProbe(Protocol):
@@ -516,6 +619,39 @@ class OutputHealth:
             raise AsrOutputUnhealthy
         self._status("asr", "recovered")
 
+    def _collector_canary(self) -> Optional[BaseException]:
+        if not self._container_ready(
+            self.config.meeting_api_container,
+            require_health=False,
+        ):
+            return CollectorCanaryError()
+        try:
+            result = self._run(
+                [
+                    self.config.docker_bin,
+                    "exec",
+                    "-i",
+                    self.config.meeting_api_container,
+                    "python",
+                    "-",
+                ],
+                input_text=build_collector_canary_program(self.config),
+                timeout=self.config.collector_timeout_seconds + 10.0,
+            )
+        except CommandBoundaryError as exc:
+            return exc
+        if result.returncode != 0:
+            return CollectorCanaryError()
+        if "collector-canary-ok" not in result.stdout.splitlines():
+            return CollectorCanaryError()
+        return None
+
+    def ensure_collector(self) -> None:
+        canary_error = self._collector_canary()
+        if canary_error is not None:
+            raise CollectorOutputUnhealthy from canary_error
+        self._status("collector", "healthy")
+
     def _network_entry(self) -> Optional[dict]:
         result = self._run(
             [
@@ -718,6 +854,12 @@ class OutputHealth:
         except Exception as exc:
             failed = True
             self._error("asr", exc)
+
+        try:
+            self.ensure_collector()
+        except Exception as exc:
+            failed = True
+            self._error("collector", exc)
 
         try:
             self.ensure_storage()

@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodic Vexa consumer-visible ASR and recording-storage check
+Description=Periodic Vexa collector, ASR, and recording-storage check
 
 [Timer]
 OnBootSec=10min

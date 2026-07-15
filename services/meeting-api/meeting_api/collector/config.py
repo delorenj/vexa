@@ -7,7 +7,15 @@ REDIS_STREAM_READ_COUNT = int(os.environ.get("REDIS_STREAM_READ_COUNT", "10"))
 REDIS_STREAM_BLOCK_MS = int(os.environ.get("REDIS_STREAM_BLOCK_MS", "2000"))  # 2 seconds
 # Use a fixed consumer name, potentially add hostname later if scaling replicas
 CONSUMER_NAME = os.environ.get("POD_NAME", "collector-main")  # Get POD_NAME from env if avail (k8s), else fixed
-PENDING_MSG_TIMEOUT_MS = 60000  # Milliseconds: Timeout after which pending messages are considered stale (e.g., 1 minute)
+PENDING_MSG_TIMEOUT_MS = max(
+    1, int(os.environ.get("PENDING_MSG_TIMEOUT_MS", "60000"))
+)
+PENDING_RECLAIM_INTERVAL_SECONDS = max(
+    0.1, float(os.environ.get("PENDING_RECLAIM_INTERVAL_SECONDS", "30"))
+)
+PENDING_RECLAIM_BATCH_SIZE = max(
+    1, int(os.environ.get("PENDING_RECLAIM_BATCH_SIZE", "100"))
+)
 
 # Configuration for Speaker Events Stream (NEW)
 REDIS_SPEAKER_EVENTS_STREAM_NAME = os.environ.get("REDIS_SPEAKER_EVENTS_STREAM_NAME", "speaker_events_relative")

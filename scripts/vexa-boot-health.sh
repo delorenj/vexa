@@ -10,8 +10,8 @@
 #      is what keeps manual "Begin transcription" AND calendar auto-join working
 #      — runtime-api spawns that image on demand, so a missing image => every
 #      bot launch 500s with "Failed to start bot container".
-#   3. Prove the consumer-visible ASR and recording-storage outputs. The output
-#      health command performs narrow, one-shot repairs before failing closed.
+#   3. Prove collector, ASR, and recording-storage outputs. Collector health is
+#      probe-only; the other output checks retain their narrow repair paths.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -44,9 +44,9 @@ else
   result=1
 fi
 
-# 3. Output canaries — real ASR audio through the LB and storage through the
-# meeting-api consumer's create_storage_client.
-log "checking ASR and recording-storage outputs..."
+# 3. Output canaries — real collector group traversal, ASR audio through the
+# LB, and storage through meeting-api's create_storage_client.
+log "checking collector, ASR, and recording-storage outputs..."
 if python3 "$REPO_ROOT/scripts/vexa-output-health.py" >>"$LOG" 2>&1; then
   log "output health OK"
 else

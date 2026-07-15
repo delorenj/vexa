@@ -15,6 +15,7 @@ import redis
 import redis.asyncio as aioredis
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from .database import init_db, async_session_local
 from .webhook_delivery import set_redis_client as set_webhook_redis
@@ -40,11 +41,14 @@ from .collector.config import (
     CONSUMER_NAME,
     BACKGROUND_TASK_INTERVAL,
     IMMUTABILITY_THRESHOLD,
+    PENDING_MSG_TIMEOUT_MS,
+    PENDING_RECLAIM_INTERVAL_SECONDS,
 )
 from .collector.consumer import (
-    claim_stale_messages,
     consume_redis_stream,
     consume_speaker_events_stream,
+    normalize_pending_message,
+    reclaim_stale_messages_periodically,
 )
 from .collector.db_writer import process_redis_to_postgres
 from .collector.endpoints import router as collector_router
@@ -180,7 +184,8 @@ async def readyz():
     only after BOTH:
       1. `redis_client.ping()` succeeded (with bounded retry)
       2. xgroup_create succeeded for both transcription_segments AND speaker_events
-      3. All three collector tasks (db-writer, main consumer, speaker events) are alive
+      3. All four collector tasks (db-writer, main consumer, pending reclaimer,
+         speaker events) are alive
 
     Wired as readinessProbe on the meeting-api Deployment (chart Pack I).
     K8s Service routes traffic only to Ready pods; a pod with no working
@@ -198,64 +203,119 @@ async def readyz():
 
 @app.get("/health/collector")
 async def health_collector():
-    """v0.10.5 Pack C.3 — Lag-aware liveness for the transcription_segments consumer.
+    """PEL-aware collector liveness with a stable counts-and-timing shape."""
 
-    Returns 503 when consumer is stalled (lag > 100 entries AND max consumer
-    idle > 60 s). kubelet livenessProbe → kubelet kills + restarts the pod
-    within failureThreshold × periodSeconds. Worst-case data loss bounded
-    at ~90 s for any future failure mode that C.1's hardened socket config
-    + C.2's task supervisor don't catch (e.g. consumer hung inside DB write,
-    deadlock in idempotency-keyed insert, etc).
-
-    Implementation details (#267 L3):
-      - Reads xinfo_groups for transcription_segments stream.
-      - Reads xinfo_consumers for the consumer group.
-      - 503 if (group lag > LAG_THRESHOLD) AND (max consumer idle_ms > IDLE_THRESHOLD_MS).
-      - Catches Redis transient (timeout/connection) errors → returns 200
-        with `{lag: -1, error: ...}` (don't fail liveness on transient
-        Redis blips; that's C.1's job).
-    """
-    from fastapi import HTTPException
-    LAG_THRESHOLD = 100
-    IDLE_THRESHOLD_MS = 60_000
-    rc = getattr(app.state, "redis_client", None)
-    if rc is None:
-        # Startup hasn't completed Redis init OR Redis was unreachable at startup.
-        # Either way: NOT ready for traffic. Pack C.4 /readyz handles this case
-        # at the readiness layer; on /health/collector we return 503 because
-        # liveness depends on the consumer being alive.
-        raise HTTPException(status_code=503, detail="Redis client not initialized")
-    try:
-        groups = await rc.xinfo_groups(REDIS_STREAM_NAME)
-        if not groups:
-            return {"lag": 0, "note": "no consumer group yet"}
-        our_group = next((g for g in groups if g.get("name") == REDIS_CONSUMER_GROUP), None)
-        if our_group is None:
-            return {"lag": 0, "note": f"group {REDIS_CONSUMER_GROUP!r} not yet created"}
-        lag = our_group.get("lag", 0)
-        consumers = await rc.xinfo_consumers(REDIS_STREAM_NAME, REDIS_CONSUMER_GROUP)
-        max_idle_ms = max((c.get("idle", 0) for c in consumers), default=0)
-        if lag > LAG_THRESHOLD and max_idle_ms > IDLE_THRESHOLD_MS:
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    f"Collector stalled: lag={lag} (>{LAG_THRESHOLD}) "
-                    f"max_consumer_idle={max_idle_ms}ms (>{IDLE_THRESHOLD_MS}ms). "
-                    f"kubelet livenessProbe should restart this pod."
-                ),
-            )
+    def payload(
+        *,
+        lag=None,
+        pending_count=None,
+        oldest_pending_idle_ms=None,
+        consumer_count=None,
+        max_consumer_idle_ms=None,
+    ):
         return {
             "lag": lag,
-            "max_consumer_idle_ms": max_idle_ms,
-            "consumers": len(consumers),
+            "pending_count": pending_count,
+            "oldest_pending_idle_ms": oldest_pending_idle_ms,
+            "consumer_count": consumer_count,
+            "max_consumer_idle_ms": max_consumer_idle_ms,
+            "stale_threshold_ms": PENDING_MSG_TIMEOUT_MS,
         }
-    except HTTPException:
-        raise
+
+    def redis_text(value):
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (bytes, bytearray)):
+            try:
+                return bytes(value).decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+        return None
+
+    def nonnegative_int(value):
+        if isinstance(value, bool):
+            return None
+        try:
+            normalized = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return normalized if normalized >= 0 else None
+
+    rc = getattr(app.state, "redis_client", None)
+    if rc is None:
+        return JSONResponse(status_code=503, content=payload())
+
+    try:
+        groups = await rc.xinfo_groups(REDIS_STREAM_NAME)
+        our_group = next(
+            (
+                group
+                for group in groups
+                if isinstance(group, dict)
+                and redis_text(group.get("name")) == REDIS_CONSUMER_GROUP
+            ),
+            None,
+        )
+        if our_group is None:
+            return JSONResponse(status_code=503, content=payload())
+
+        lag = nonnegative_int(our_group.get("lag"))
+        pending_count = nonnegative_int(our_group.get("pending"))
+        if lag is None or pending_count is None:
+            raise ValueError("Redis returned incomplete collector group metadata")
+
+        pending_details = []
+        if pending_count:
+            pending_details = await rc.xpending_range(
+                name=REDIS_STREAM_NAME,
+                groupname=REDIS_CONSUMER_GROUP,
+                min="-",
+                max="+",
+                count=pending_count,
+            )
+        pending_entries = [
+            pending
+            for detail in pending_details
+            if isinstance(detail, dict)
+            and (pending := normalize_pending_message(detail)) is not None
+        ]
+        if pending_count and not pending_entries:
+            raise ValueError("Redis returned unusable pending metadata")
+        oldest_pending_idle_ms = max(
+            (pending.idle_ms for pending in pending_entries),
+            default=0,
+        )
+
+        consumers = await rc.xinfo_consumers(REDIS_STREAM_NAME, REDIS_CONSUMER_GROUP)
+        consumer_idle_values = [
+            idle
+            for consumer in consumers
+            if isinstance(consumer, dict)
+            and (idle := nonnegative_int(consumer.get("idle"))) is not None
+        ]
+        response_payload = payload(
+            lag=lag,
+            pending_count=pending_count,
+            oldest_pending_idle_ms=oldest_pending_idle_ms,
+            consumer_count=len(consumers),
+            max_consumer_idle_ms=max(consumer_idle_values, default=0),
+        )
+        max_consumer_idle_ms = response_payload["max_consumer_idle_ms"]
+        status_code = (
+            503
+            if (
+                oldest_pending_idle_ms > PENDING_MSG_TIMEOUT_MS
+                or (lag > 100 and max_consumer_idle_ms > 60_000)
+            )
+            else 200
+        )
+        return JSONResponse(status_code=status_code, content=response_payload)
     except Exception as e:
-        # Don't fail liveness on transient Redis errors — C.1 timeouts handle
-        # those. Only fail liveness on confirmed stall (above).
-        logger.debug(f"/health/collector transient error: {e}")
-        return {"lag": -1, "error": str(e)}
+        logger.warning(
+            "/health/collector Redis inspection failed (%s)",
+            type(e).__name__,
+        )
+        return JSONResponse(status_code=503, content=payload())
 
 
 @app.on_event("startup")
@@ -359,9 +419,6 @@ async def startup():
             else:
                 logger.error(f"Failed to create speaker events consumer group: {e}", exc_info=True)
 
-        # Claim stale messages before starting consumers
-        await claim_stale_messages(redis_client)
-
         # Start collector background tasks — v0.10.5 Pack C.2 supervised
         # (auto-restart on crash via _restart_on_crash done-callback).
         _spawn_supervised_task(
@@ -375,6 +432,16 @@ async def startup():
             lambda: consume_redis_stream(redis_client),
         )
         logger.info(f"Redis Stream consumer task started (Stream: {REDIS_STREAM_NAME}, Group: {REDIS_CONSUMER_GROUP}, Consumer: {CONSUMER_NAME})")
+
+        _spawn_supervised_task(
+            "collector-pending-reclaimer",
+            lambda: reclaim_stale_messages_periodically(redis_client),
+        )
+        logger.info(
+            "Redis pending recovery task started (Interval: %ss, Threshold: %dms)",
+            PENDING_RECLAIM_INTERVAL_SECONDS,
+            PENDING_MSG_TIMEOUT_MS,
+        )
 
         _spawn_supervised_task(
             "collector-speaker-events",
@@ -391,7 +458,7 @@ async def startup():
     # All preconditions are now satisfied:
     #   1. Redis ping succeeded (bounded retry above; raises if all 20 fail).
     #   2. xgroup_create succeeded for both streams.
-    #   3. All three collector tasks spawned + supervised (Pack C.2).
+    #   3. All four collector tasks spawned + supervised (Pack C.2).
     # /readyz now returns 200; K8s Service starts routing traffic.
     global _startup_complete
     _startup_complete = True

@@ -1,6 +1,5 @@
 """Unit tests for collector config -- verifying defaults and env-var parsing."""
 import os
-import pytest
 
 
 class TestConfigDefaults:
@@ -30,8 +29,15 @@ class TestConfigDefaults:
         assert len(CONSUMER_NAME) > 0
 
     def test_pending_msg_timeout_positive(self):
-        from meeting_api.collector.config import PENDING_MSG_TIMEOUT_MS
+        from meeting_api.collector.config import (
+            PENDING_MSG_TIMEOUT_MS,
+            PENDING_RECLAIM_BATCH_SIZE,
+            PENDING_RECLAIM_INTERVAL_SECONDS,
+        )
+
         assert PENDING_MSG_TIMEOUT_MS > 0
+        assert PENDING_RECLAIM_BATCH_SIZE > 0
+        assert PENDING_RECLAIM_INTERVAL_SECONDS > 0
 
     def test_background_task_interval_positive(self):
         from meeting_api.collector.config import BACKGROUND_TASK_INTERVAL

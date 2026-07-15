@@ -1,14 +1,19 @@
 import logging
 import asyncio
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Dict, Mapping, Optional
+
 import redis.asyncio as aioredis
 import redis # For redis.exceptions
-from typing import Dict, Any
 
+from .canary import is_collector_canary_stream_message
 from .config import (
     REDIS_STREAM_NAME,
     REDIS_CONSUMER_GROUP,
     CONSUMER_NAME,
     PENDING_MSG_TIMEOUT_MS,
+    PENDING_RECLAIM_BATCH_SIZE,
+    PENDING_RECLAIM_INTERVAL_SECONDS,
     REDIS_STREAM_READ_COUNT,
     REDIS_STREAM_BLOCK_MS,
     REDIS_SPEAKER_EVENTS_STREAM_NAME,
@@ -18,91 +23,212 @@ from .processors import process_stream_message, process_speaker_event_message
 
 logger = logging.getLogger(__name__)
 
-async def claim_stale_messages(redis_c: aioredis.Redis):
-    """Claims and processes stale messages from the Redis Stream for the current consumer."""
-    messages_claimed_total = 0
-    processed_claim_count = 0
-    acked_claim_count = 0
-    error_claim_count = 0
 
-    logger.info(f"Starting stale message check (consumer: {CONSUMER_NAME}, idle > {PENDING_MSG_TIMEOUT_MS}ms).")
+@dataclass(frozen=True)
+class PendingMessageMetadata:
+    message_id: str
+    idle_ms: int
 
+
+@dataclass(frozen=True)
+class ReclaimPassResult:
+    inspected: int = 0
+    stale: int = 0
+    claimed: int = 0
+    processed: int = 0
+    acknowledged: int = 0
+    errors: int = 0
+
+
+def _redis_text(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return None
+
+
+def _nonnegative_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
     try:
-        while True:
-            pending_details = await redis_c.xpending_range(
-                name=REDIS_STREAM_NAME,
-                groupname=REDIS_CONSUMER_GROUP,
-                min='-',
-                max='+',
-                count=100
+        normalized = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return normalized if normalized >= 0 else None
+
+
+def normalize_pending_message(
+    metadata: Mapping[str, Any],
+) -> Optional[PendingMessageMetadata]:
+    """Normalize redis-py XPENDING metadata across current and legacy keys."""
+
+    message_id = _redis_text(metadata.get("message_id"))
+    if message_id is None:
+        return None
+
+    # redis-py 5+ exposes ``time_since_delivered``. ``idle`` is retained only
+    # for compatibility with older fakes/clients and is not preferred when the
+    # current key is present.
+    idle_key = (
+        "time_since_delivered"
+        if "time_since_delivered" in metadata
+        else "idle"
+    )
+    idle_ms = _nonnegative_int(metadata.get(idle_key))
+    if idle_ms is None:
+        return None
+    return PendingMessageMetadata(message_id=message_id, idle_ms=idle_ms)
+
+
+def _decode_stream_data(message_data: Any) -> Dict[str, Any]:
+    if not isinstance(message_data, Mapping):
+        raise TypeError("Redis stream message data must be a mapping")
+    decoded: Dict[str, Any] = {}
+    for raw_key, raw_value in message_data.items():
+        key = _redis_text(raw_key)
+        if key is None:
+            raise ValueError("Redis stream field name is not valid UTF-8")
+        value = _redis_text(raw_value)
+        decoded[key] = raw_value if value is None else value
+    return decoded
+
+
+async def claim_stale_messages(
+    redis_c: aioredis.Redis,
+    *,
+    timeout_ms: int = PENDING_MSG_TIMEOUT_MS,
+    batch_size: int = PENDING_RECLAIM_BATCH_SIZE,
+    processor: Optional[
+        Callable[[str, Dict[str, Any], aioredis.Redis], Awaitable[bool]]
+    ] = None,
+) -> ReclaimPassResult:
+    """Run one bounded stale pending recovery pass."""
+
+    process_message = process_stream_message if processor is None else processor
+    pending_details = await redis_c.xpending_range(
+        name=REDIS_STREAM_NAME,
+        groupname=REDIS_CONSUMER_GROUP,
+        min="-",
+        max="+",
+        count=max(1, batch_size),
+        idle=timeout_ms + 1,
+    )
+    normalized = [
+        pending
+        for detail in pending_details
+        if isinstance(detail, Mapping)
+        and (pending := normalize_pending_message(detail)) is not None
+    ]
+    stale_candidates = [pending for pending in normalized if pending.idle_ms > timeout_ms]
+    result = ReclaimPassResult(
+        inspected=len(pending_details),
+        stale=len(stale_candidates),
+    )
+    if not stale_candidates:
+        return result
+
+    claimed_messages = await redis_c.xclaim(
+        name=REDIS_STREAM_NAME,
+        groupname=REDIS_CONSUMER_GROUP,
+        consumername=CONSUMER_NAME,
+        min_idle_time=timeout_ms,
+        message_ids=[pending.message_id for pending in stale_candidates],
+    )
+
+    claimed = len(claimed_messages)
+    processed = 0
+    acknowledged = 0
+    errors = 0
+    for raw_message_id, raw_message_data in claimed_messages:
+        message_id = _redis_text(raw_message_id)
+        if message_id is None:
+            errors += 1
+            continue
+        try:
+            message_data = _decode_stream_data(raw_message_data)
+            processed += 1
+            success = await process_message(message_id, message_data, redis_c)
+            if not success:
+                errors += 1
+                continue
+            acked = await redis_c.xack(
+                REDIS_STREAM_NAME,
+                REDIS_CONSUMER_GROUP,
+                message_id,
+            )
+            if acked:
+                acknowledged += 1
+                if is_collector_canary_stream_message(message_data):
+                    try:
+                        await redis_c.xdel(REDIS_STREAM_NAME, message_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "Acknowledged collector canary cleanup failed (%s)",
+                            type(exc).__name__,
+                        )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "Stale pending message processing failed (%s); entry left pending",
+                type(exc).__name__,
+            )
+            errors += 1
+
+    final = ReclaimPassResult(
+        inspected=result.inspected,
+        stale=result.stale,
+        claimed=claimed,
+        processed=processed,
+        acknowledged=acknowledged,
+        errors=errors,
+    )
+    logger.info(
+        "Stale pending recovery pass inspected=%d stale=%d claimed=%d "
+        "processed=%d acknowledged=%d errors=%d",
+        final.inspected,
+        final.stale,
+        final.claimed,
+        final.processed,
+        final.acknowledged,
+        final.errors,
+    )
+    return final
+
+
+async def reclaim_stale_messages_periodically(
+    redis_c: aioredis.Redis,
+    *,
+    interval_seconds: float = PENDING_RECLAIM_INTERVAL_SECONDS,
+    reclaim_pass: Optional[Callable[[aioredis.Redis], Awaitable[Any]]] = None,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Run non-overlapping reclaim passes for the collector's lifetime."""
+
+    run_pass = claim_stale_messages if reclaim_pass is None else reclaim_pass
+    interval = max(0.1, interval_seconds)
+    while True:
+        try:
+            await run_pass(redis_c)
+        except asyncio.CancelledError:
+            logger.info("Stale pending recovery task cancelled")
+            raise
+        except Exception as exc:
+            # A reclaim failure must never terminate the new-message consumer.
+            logger.error(
+                "Stale pending recovery pass failed (%s); retrying next interval",
+                type(exc).__name__,
             )
 
-            if not pending_details:
-                logger.debug("No more pending messages found for the group during stale check.")
-                break
-
-            stale_candidates = [
-                msg for msg in pending_details
-                if msg.get('idle', 0) > PENDING_MSG_TIMEOUT_MS
-            ]
-
-            if not stale_candidates:
-                logger.debug("No messages found exceeding idle time in the current pending batch.")
-                if len(pending_details) < 100:
-                    break
-                else:
-                    logger.debug("Checked 100 pending messages, none were stale enough. More might exist but stopping check for this run to avoid long loops on very busy streams.")
-                    break
-
-            stale_message_ids = [msg['message_id'] for msg in stale_candidates]
-            logger.info(f"Found {len(stale_message_ids)} potentially stale message(s) to claim: {stale_message_ids}")
-
-            if stale_message_ids:
-                claimed_messages = await redis_c.xclaim(
-                    name=REDIS_STREAM_NAME,
-                    groupname=REDIS_CONSUMER_GROUP,
-                    consumername=CONSUMER_NAME,
-                    min_idle_time=PENDING_MSG_TIMEOUT_MS,
-                    message_ids=stale_message_ids,
-                )
-
-                messages_claimed_now = len(claimed_messages)
-                messages_claimed_total += messages_claimed_now
-                if messages_claimed_now > 0:
-                    logger.info(f"Successfully claimed {messages_claimed_now} stale message(s): {[msg[0].decode('utf-8') for msg in claimed_messages]}")
-
-                for message_id_bytes, message_data_bytes in claimed_messages:
-                    message_id_str = message_id_bytes.decode('utf-8') if isinstance(message_id_bytes, bytes) else message_id_bytes
-                    message_data_decoded: Dict[str, Any] = {}
-                    if isinstance(message_data_bytes, dict):
-                        message_data_decoded = {k: v for k, v in message_data_bytes.items()}
-                    else:
-                        message_data_decoded = {k.decode('utf-8'): v.decode('utf-8') for k, v in message_data_bytes.items()}
-
-                    logger.info(f"Processing claimed stale message {message_id_str}...")
-                    processed_claim_count += 1
-                    try:
-                        success = await process_stream_message(message_id_str, message_data_decoded, redis_c)
-                        if success:
-                            logger.info(f"Successfully processed claimed stale message {message_id_str}. Acknowledging.")
-                            await redis_c.xack(REDIS_STREAM_NAME, REDIS_CONSUMER_GROUP, message_id_str)
-                            acked_claim_count += 1
-                        else:
-                            logger.warning(f"Processing failed for claimed stale message {message_id_str}. Not acknowledging.")
-                            error_claim_count += 1
-                    except Exception as e:
-                        logger.error(f"Error processing claimed stale message {message_id_str}: {e}", exc_info=True)
-                        error_claim_count += 1
-
-            if not stale_candidates or len(pending_details) < 100:
-                break
-
-    except redis.exceptions.RedisError as e:
-        logger.error(f"Redis error during stale message claiming: {e}", exc_info=True)
-    except Exception as e:
-        logger.error(f"Unexpected error during stale message claiming: {e}", exc_info=True)
-
-    logger.info(f"Stale message check finished. Total claimed: {messages_claimed_total}, Processed: {processed_claim_count}, Acked: {acked_claim_count}, Errors: {error_claim_count}")
+        try:
+            await sleep(interval)
+        except asyncio.CancelledError:
+            logger.info("Stale pending recovery task cancelled")
+            raise
 
 async def _ensure_group(redis_c: aioredis.Redis, stream: str, group: str) -> bool:
     """Create consumer group if missing. Returns True if group exists or was created."""
@@ -140,32 +266,66 @@ async def consume_redis_stream(redis_c: aioredis.Redis):
 
             for stream_name_bytes, messages in response:
                 message_ids_to_ack = []
+                canary_ids_to_delete = []
                 processed_count = 0
 
                 for message_id_bytes, message_data_bytes in messages:
-                    message_id_str = message_id_bytes.decode('utf-8') if isinstance(message_id_bytes, bytes) else message_id_bytes
-                    message_data_decoded: Dict[str, Any] = {}
-                    if isinstance(message_data_bytes, dict):
-                        message_data_decoded = {k: v for k, v in message_data_bytes.items()}
-                    else:
-                        message_data_decoded = {k.decode('utf-8'): v.decode('utf-8') for k, v in message_data_bytes.items()}
+                    message_id_str = _redis_text(message_id_bytes)
+                    if message_id_str is None:
+                        logger.error("Received a stream message with an invalid identifier")
+                        continue
+                    message_data_decoded = _decode_stream_data(message_data_bytes)
 
                     should_ack = False
                     processed_count += 1
                     try:
                         should_ack = await process_stream_message(message_id_str, message_data_decoded, redis_c)
-                    except Exception as e:
-                        logger.error(f"Critical error during process_stream_message call for {message_id_str}: {e}", exc_info=True)
+                    except Exception as exc:
+                        logger.error(
+                            "Critical stream processing error (%s)",
+                            type(exc).__name__,
+                            exc_info=True,
+                        )
                         should_ack = False
                     if should_ack:
                         message_ids_to_ack.append(message_id_str)
+                        if is_collector_canary_stream_message(message_data_decoded):
+                            canary_ids_to_delete.append(message_id_str)
 
                 if message_ids_to_ack:
                     try:
-                        await redis_c.xack(REDIS_STREAM_NAME, REDIS_CONSUMER_GROUP, *message_ids_to_ack)
-                        logger.debug(f"Acknowledged {len(message_ids_to_ack)}/{processed_count} messages: {message_ids_to_ack}")
-                    except Exception as e:
-                        logger.error(f"Failed to acknowledge messages {message_ids_to_ack}: {e}", exc_info=True)
+                        acked_count = await redis_c.xack(
+                            REDIS_STREAM_NAME,
+                            REDIS_CONSUMER_GROUP,
+                            *message_ids_to_ack,
+                        )
+                        logger.debug(
+                            "Acknowledged %d/%d processed stream messages",
+                            acked_count,
+                            processed_count,
+                        )
+                    except Exception as exc:
+                        logger.error(
+                            "Failed to acknowledge processed stream messages (%s)",
+                            type(exc).__name__,
+                            exc_info=True,
+                        )
+                        continue
+
+                    if (
+                        canary_ids_to_delete
+                        and acked_count == len(message_ids_to_ack)
+                    ):
+                        try:
+                            await redis_c.xdel(
+                                REDIS_STREAM_NAME,
+                                *canary_ids_to_delete,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Acknowledged collector canary cleanup failed (%s)",
+                                type(exc).__name__,
+                            )
 
         except asyncio.CancelledError:
             logger.info("Redis Stream consumer task cancelled.")

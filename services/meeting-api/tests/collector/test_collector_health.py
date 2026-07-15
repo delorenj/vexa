@@ -1,0 +1,131 @@
+"""PEL-aware /health/collector endpoint regression tests."""
+
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+
+from meeting_api.collector.config import PENDING_MSG_TIMEOUT_MS
+from meeting_api.main import app, health_collector
+
+EXPECTED_KEYS = {
+    "lag",
+    "pending_count",
+    "oldest_pending_idle_ms",
+    "consumer_count",
+    "max_consumer_idle_ms",
+    "stale_threshold_ms",
+}
+
+
+@pytest.fixture
+def set_health_redis():
+    sentinel = object()
+    previous = getattr(app.state, "redis_client", sentinel)
+
+    def setter(redis_c):
+        app.state.redis_client = redis_c
+
+    yield setter
+
+    if previous is sentinel:
+        del app.state.redis_client
+    else:
+        app.state.redis_client = previous
+
+
+def response_payload(response):
+    return json.loads(response.body.decode("utf-8"))
+
+
+def fake_redis(*, lag=0, pending=None, consumer_idle=0):
+    pending = [] if pending is None else pending
+    redis_c = AsyncMock()
+    redis_c.xinfo_groups.return_value = [
+        {"name": "collector_group", "lag": lag, "pending": len(pending)}
+    ]
+    redis_c.xpending_range.return_value = pending
+    redis_c.xinfo_consumers.return_value = [
+        {"name": "collector-main", "idle": consumer_idle}
+    ]
+    return redis_c
+
+
+@pytest.mark.asyncio
+async def test_stale_pel_returns_503_even_when_lag_is_zero(set_health_redis):
+    redis_c = fake_redis(
+        lag=0,
+        pending=[
+            {
+                "message_id": "sensitive-stream-id",
+                "consumer": "collector-main",
+                "time_since_delivered": PENDING_MSG_TIMEOUT_MS + 1,
+                "times_delivered": 1,
+            }
+        ],
+        consumer_idle=123,
+    )
+    set_health_redis(redis_c)
+
+    response = await health_collector()
+    payload = response_payload(response)
+
+    assert response.status_code == 503
+    assert payload == {
+        "lag": 0,
+        "pending_count": 1,
+        "oldest_pending_idle_ms": PENDING_MSG_TIMEOUT_MS + 1,
+        "consumer_count": 1,
+        "max_consumer_idle_ms": 123,
+        "stale_threshold_ms": PENDING_MSG_TIMEOUT_MS,
+    }
+    assert "sensitive-stream-id" not in response.body.decode("utf-8")
+    assert set(payload) == EXPECTED_KEYS
+    assert all(value is None or isinstance(value, int) for value in payload.values())
+
+
+@pytest.mark.asyncio
+async def test_no_pending_entries_returns_200(set_health_redis):
+    redis_c = fake_redis(lag=0, pending=[], consumer_idle=50)
+    set_health_redis(redis_c)
+
+    response = await health_collector()
+
+    assert response.status_code == 200
+    assert response_payload(response)["oldest_pending_idle_ms"] == 0
+    redis_c.xpending_range.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fresh_pending_entries_return_200(set_health_redis):
+    redis_c = fake_redis(
+        pending=[
+            {
+                "message_id": b"1-0",
+                "time_since_delivered": PENDING_MSG_TIMEOUT_MS,
+            }
+        ]
+    )
+    set_health_redis(redis_c)
+
+    response = await health_collector()
+
+    assert response.status_code == 200
+    assert response_payload(response)["pending_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_redis_inspection_error_is_safe_503_with_stable_shape(set_health_redis):
+    redis_c = AsyncMock()
+    redis_c.xinfo_groups.side_effect = RuntimeError("must not escape")
+    set_health_redis(redis_c)
+
+    response = await health_collector()
+    payload = response_payload(response)
+
+    assert response.status_code == 503
+    assert set(payload) == EXPECTED_KEYS
+    assert payload["stale_threshold_ms"] == PENDING_MSG_TIMEOUT_MS
+    assert all(
+        value is None for key, value in payload.items() if key != "stale_threshold_ms"
+    )

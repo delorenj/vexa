@@ -1,20 +1,19 @@
 import logging
 import json
-import uuid
 import os
 import hmac
 import base64
-from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, Optional, List, Tuple
+from datetime import datetime, timezone
+from typing import Dict, Any, Optional
 
 import redis # For redis.exceptions
 import redis.asyncio as aioredis # For type hinting redis_client
-from sqlalchemy import select, and_
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import async_session_local
 from ..models import Meeting, MeetingSession
-from ..schemas import Platform
+from .canary import COLLECTOR_CANARY_TYPE, process_collector_canary
 from .config import REDIS_SEGMENT_TTL, REDIS_SPEAKER_EVENT_KEY_PREFIX, REDIS_SPEAKER_EVENT_TTL
 
 logger = logging.getLogger(__name__)
@@ -140,14 +139,21 @@ async def process_stream_message(message_id: str, message_data: Dict[str, Any], 
     payload_json = ""
     try:
         if 'payload' not in message_data:
-            logger.warning(f"Message {message_id} missing 'payload' field. Skipping.")
+            logger.warning("Stream message missing 'payload' field. Skipping.")
             return True
 
         payload_json = message_data['payload']
         stream_data = json.loads(payload_json)
+        if not isinstance(stream_data, dict):
+            logger.warning("Stream payload is not a JSON object. Skipping.")
+            return True
         message_type = stream_data.get("type", "transcription")
 
-        user = None
+        # Health canaries are Redis-only by design. Route them before opening a
+        # database session or validating meeting/session/token fields.
+        if message_type == COLLECTOR_CANARY_TYPE:
+            return await process_collector_canary(stream_data, redis_c)
+
         meeting: Optional[Meeting] = None
         internal_meeting_id: Optional[int] = None
 
@@ -160,8 +166,6 @@ async def process_stream_message(message_id: str, message_data: Dict[str, Any], 
                 claims = verify_meeting_token(token) if token else None
                 if claims:
                     internal_meeting_id = int(claims.get('meeting_id'))
-                    platform_val = claims.get('platform') or stream_data.get('platform')
-                    native_meeting_id = claims.get('native_meeting_id') or stream_data.get('meeting_id')
                 elif not token:
                     # No token provided — trusted internal message
                     raw_mid = stream_data.get('meeting_id')
@@ -169,8 +173,6 @@ async def process_stream_message(message_id: str, message_data: Dict[str, Any], 
                         logger.warning(f"Message {message_id} (type: {message_type}) has no token and no meeting_id. Skipping.")
                         return True
                     internal_meeting_id = int(raw_mid)
-                    platform_val = stream_data.get('platform')
-                    native_meeting_id = stream_data.get('native_meeting_id')
                     logger.debug(f"Message {message_id} accepted without token (internal stream)")
                 else:
                     logger.warning(f"Message {message_id} (type: {message_type}) failed MeetingToken verification. Skipping.")
@@ -290,7 +292,7 @@ async def process_stream_message(message_id: str, message_data: Dict[str, Any], 
             if segment_count > 0:
                 try:
                     async with redis_c.pipeline(transaction=True) as pipe:
-                        pipe.sadd(f"active_meetings", str(internal_meeting_id))
+                        pipe.sadd("active_meetings", str(internal_meeting_id))
                         pipe.expire(hash_key, REDIS_SEGMENT_TTL)
                         if segments_to_store:
                             pipe.hset(hash_key, mapping=segments_to_store)
@@ -312,7 +314,10 @@ async def process_stream_message(message_id: str, message_data: Dict[str, Any], 
             return True
 
     except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse JSON payload for message {message_id}: {e}. Payload: {payload_json[:200]}... Acking to avoid loop.")
+        logger.error(
+            "Failed to parse JSON stream payload (%s). Acking to avoid a retry loop.",
+            type(e).__name__,
+        )
         return True
     except Exception as e:
         logger.error(f"Unexpected error in process_stream_message for {message_id}: {e}", exc_info=True)
@@ -399,7 +404,7 @@ async def process_speaker_event_message(message_id: str, event_data: Dict[str, A
         async with redis_c.pipeline(transaction=True) as pipe:
             pipe.zadd(sorted_set_key, {event_payload_json: relative_timestamp_ms})
             pipe.expire(sorted_set_key, REDIS_SPEAKER_EVENT_TTL)
-            results = await pipe.execute()
+            await pipe.execute()
 
         logger.debug(f"[SpeakerProcessor] Stored speaker event for UID '{session_uid}' at {relative_timestamp_ms}ms. Key: {sorted_set_key}. Message ID: {message_id}")
         return True

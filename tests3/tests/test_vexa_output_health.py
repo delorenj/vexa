@@ -57,6 +57,8 @@ class FakeRunner:
         self.connect_calls = 0
         self.storage_calls = 0
         self.storage_always_fails = False
+        self.collector_calls = 0
+        self.collector_outcome = "ok"
         self.inputs = []
         self.commands = []
 
@@ -113,6 +115,26 @@ class FakeRunner:
             return self._ok()
 
         if len(args) >= 3 and args[1:3] == ["exec", "-i"]:
+            if input_text and "run_collector_canary_probe" in input_text:
+                self.collector_calls += 1
+                if self.collector_outcome == "boundary_failure":
+                    raise health.CommandBoundaryError
+                if self.collector_outcome == "timeout":
+                    return health.CommandResult(
+                        1,
+                        "collector-canary-error:CollectorCanaryTimeout\n",
+                        "",
+                    )
+                if self.collector_outcome == "malformed_ack":
+                    return health.CommandResult(
+                        1,
+                        "collector-canary-error:CollectorCanaryAckMismatch\n",
+                        "",
+                    )
+                if self.collector_outcome == "command_failure":
+                    return self._fail()
+                return self._ok("collector-canary-ok\n")
+
             self.storage_calls += 1
             topology_ok = (
                 self.states.get("minio-c", {}).get("Status") == "running"
@@ -141,7 +163,7 @@ class FakeRunner:
         raise AssertionError(f"unexpected command boundary: {args!r}")
 
 
-def test_config():
+def make_config():
     env = {
         "VEXA_OUTPUT_DOCKER_BIN": "docker",
         "VEXA_OUTPUT_PYTHON_BIN": "python3",
@@ -150,6 +172,11 @@ def test_config():
         "VEXA_OUTPUT_NETWORK": "net",
         "VEXA_OUTPUT_MINIO_CONTAINER": "minio-c",
         "VEXA_OUTPUT_MEETING_API_CONTAINER": "meeting-c",
+        "VEXA_OUTPUT_COLLECTOR_STREAM": "test-transcription-stream",
+        "VEXA_OUTPUT_COLLECTOR_GROUP": "test-collector-group",
+        "VEXA_OUTPUT_COLLECTOR_TIMEOUT_SECONDS": "7",
+        "VEXA_OUTPUT_COLLECTOR_POLL_SECONDS": "0.2",
+        "VEXA_OUTPUT_COLLECTOR_ACK_TTL_SECONDS": "45",
         "VEXA_OUTPUT_WORKER_1_CONTAINER": "worker-a",
         "VEXA_OUTPUT_WORKER_2_CONTAINER": "worker-b",
         "VEXA_OUTPUT_LB_CONTAINER": "lb",
@@ -164,7 +191,7 @@ def test_config():
 class OutputHealthTests(unittest.TestCase):
     def run_health(self, runner, asr):
         command = health.OutputHealth(
-            test_config(),
+            make_config(),
             runner,
             asr,
             sleep=lambda _seconds: None,
@@ -179,11 +206,70 @@ class OutputHealthTests(unittest.TestCase):
 
         self.assertEqual(self.run_health(runner, asr), 0)
         self.assertEqual(asr.calls, 1)
+        self.assertEqual(runner.collector_calls, 1)
         self.assertEqual(runner.storage_calls, 1)
         self.assertEqual(runner.recovery_calls, 0)
         self.assertEqual(runner.compose_calls, 0)
         self.assertEqual(runner.disconnect_calls, 0)
         self.assertEqual(runner.connect_calls, 0)
+
+    def test_collector_timeout_is_hard_failure_without_repair(self):
+        runner = FakeRunner()
+        runner.collector_outcome = "timeout"
+
+        self.assertEqual(self.run_health(runner, FakeAsrProbe([True])), 1)
+        self.assertEqual(runner.collector_calls, 1)
+        self.assertEqual(runner.recovery_calls, 0)
+        self.assertEqual(runner.compose_calls, 0)
+        self.assertEqual(runner.disconnect_calls, 0)
+        self.assertEqual(runner.connect_calls, 0)
+
+    def test_collector_malformed_ack_is_hard_failure(self):
+        runner = FakeRunner()
+        runner.collector_outcome = "malformed_ack"
+
+        self.assertEqual(self.run_health(runner, FakeAsrProbe([True])), 1)
+        self.assertEqual(runner.collector_calls, 1)
+
+    def test_collector_container_command_failure_is_hard_failure(self):
+        runner = FakeRunner()
+        runner.collector_outcome = "command_failure"
+
+        self.assertEqual(self.run_health(runner, FakeAsrProbe([True])), 1)
+        self.assertEqual(runner.collector_calls, 1)
+
+    def test_collector_probe_uses_safe_argv_and_stdin_boundary(self):
+        config = dataclasses.replace(make_config(), asr_token="do-not-expose-secret")
+        runner = FakeRunner()
+        command = health.OutputHealth(
+            config,
+            runner,
+            FakeAsrProbe([True]),
+            sleep=lambda _seconds: None,
+            monotonic=lambda: 0.0,
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(command.run(), 0)
+
+        program = next(
+            value for value in runner.inputs if "run_collector_canary_probe" in value
+        )
+        exec_command = next(
+            args
+            for args in runner.commands
+            if args[1:3] == ["exec", "-i"] and args[-3:] == ["meeting-c", "python", "-"]
+        )
+        self.assertEqual(
+            exec_command,
+            ["docker", "exec", "-i", "meeting-c", "python", "-"],
+        )
+        self.assertIn('"stream":"test-transcription-stream"', program)
+        self.assertIn('"group":"test-collector-group"', program)
+        self.assertNotIn("do-not-expose-secret", program)
+        self.assertNotIn("redis://", " ".join(exec_command))
+        self.assertNotIn("token", " ".join(exec_command).casefold())
+        compile(program, "<collector-canary>", "exec")
 
     def test_stopped_workers_trigger_one_recovery_and_canary_retry(self):
         runner = FakeRunner()
@@ -257,13 +343,18 @@ class OutputHealthTests(unittest.TestCase):
         self.assertEqual(runner.storage_calls, 2)
 
     def test_container_and_project_names_are_overrideable(self):
-        config = test_config()
+        config = make_config()
 
         self.assertEqual(config.compose_project, "project")
         self.assertEqual(config.compose_env_file, Path("/tmp/vexa-test.env"))
         self.assertEqual(config.network_name, "net")
         self.assertEqual(config.minio_container, "minio-c")
         self.assertEqual(config.meeting_api_container, "meeting-c")
+        self.assertEqual(config.collector_stream, "test-transcription-stream")
+        self.assertEqual(config.collector_group, "test-collector-group")
+        self.assertEqual(config.collector_timeout_seconds, 7.0)
+        self.assertEqual(config.collector_poll_seconds, 0.2)
+        self.assertEqual(config.collector_ack_ttl_seconds, 45)
         self.assertEqual(config.worker_containers, ("worker-a", "worker-b"))
         self.assertEqual(config.lb_container, "lb")
 
@@ -286,7 +377,7 @@ class HttpAsrProbeTests(unittest.TestCase):
 
     def test_posts_repository_fixture_and_accepts_expected_output_shape(self):
         config = dataclasses.replace(
-            test_config(),
+            make_config(),
             asr_expected_text="hello from vexa",
         )
         response = self.Response(
@@ -318,7 +409,7 @@ class HttpAsrProbeTests(unittest.TestCase):
 
         with mock.patch.object(health.urllib.request, "urlopen", return_value=response):
             with self.assertRaises(health.AsrResponseError):
-                health.HttpAsrProbe(test_config()).check()
+                health.HttpAsrProbe(make_config()).check()
 
 
 class StorageCanaryProgramTests(unittest.TestCase):
@@ -424,7 +515,9 @@ class WiringTests(unittest.TestCase):
         service = (ROOT / "deploy/systemd/vexa-output-health.service").read_text()
         timer = (ROOT / "deploy/systemd/vexa-output-health.timer").read_text()
         self.assertIn("scripts/vexa-output-health.py", service)
+        self.assertIn("collector", service)
         self.assertNotIn("ensure-vexa-bot-image", service)
+        self.assertIn("collector", timer)
         self.assertIn("Unit=vexa-output-health.service", timer)
         self.assertIn("Persistent=true", timer)
 
