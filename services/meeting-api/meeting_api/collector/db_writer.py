@@ -1,11 +1,11 @@
-import asyncio
-import json
 import logging
+import json
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Set
 
-import redis  # For redis.exceptions
+import redis # For redis.exceptions
 import redis.asyncio as aioredis
 from sqlalchemy import text as sql_text
 
@@ -25,16 +25,7 @@ class PendingLiveTranscription:
     serialized_payload: Any
 
 
-def create_transcription_object(
-    meeting_id: int,
-    start: float,
-    end: float,
-    text: str,
-    language: Optional[str],
-    session_uid: Optional[str],
-    mapped_speaker_name: Optional[str],
-    segment_id: Optional[str] = None,
-) -> Transcription:
+def create_transcription_object(meeting_id: int, start: float, end: float, text: str, language: Optional[str], session_uid: Optional[str], mapped_speaker_name: Optional[str], segment_id: Optional[str] = None) -> Transcription:
     """Creates a Transcription ORM object without adding/committing."""
     return Transcription(
         meeting_id=meeting_id,
@@ -45,7 +36,7 @@ def create_transcription_object(
         language=language,
         session_uid=session_uid,
         segment_id=segment_id,
-        created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        created_at=datetime.utcnow()
     )
 
 
@@ -141,9 +132,7 @@ async def quarantine_blocked_live_segments(
     await pipeline.execute()
 
 
-async def process_redis_to_postgres(
-    redis_c: aioredis.Redis, local_transcription_filter=None
-):
+async def process_redis_to_postgres(redis_c: aioredis.Redis, local_transcription_filter=None):
     """
     Background task: move immutable segments from Redis Hash to Postgres.
     No dedup — segment_id uniqueness handles it via UPSERT.
@@ -172,27 +161,21 @@ async def process_redis_to_postgres(
                             await redis_c.srem("active_meetings", meeting_id_str)
                             continue
 
-                        immutability_time = datetime.now(timezone.utc) - timedelta(
-                            seconds=IMMUTABILITY_THRESHOLD
-                        )
+                        immutability_time = datetime.now(timezone.utc) - timedelta(seconds=IMMUTABILITY_THRESHOLD)
 
                         for seg_key, segment_json in redis_segments.items():
                             try:
                                 segment_data = json.loads(segment_json)
 
-                                if "updated_at" not in segment_data:
+                                if 'updated_at' not in segment_data:
                                     continue
 
-                                updated_at_str = segment_data["updated_at"]
-                                if updated_at_str.endswith("Z"):
-                                    updated_at_str = updated_at_str[:-1] + "+00:00"
-                                segment_updated_at = datetime.fromisoformat(
-                                    updated_at_str
-                                )
+                                updated_at_str = segment_data['updated_at']
+                                if updated_at_str.endswith('Z'):
+                                    updated_at_str = updated_at_str[:-1] + '+00:00'
+                                segment_updated_at = datetime.fromisoformat(updated_at_str)
                                 if segment_updated_at.tzinfo is None:
-                                    segment_updated_at = segment_updated_at.replace(
-                                        tzinfo=timezone.utc
-                                    )
+                                    segment_updated_at = segment_updated_at.replace(tzinfo=timezone.utc)
 
                                 if segment_updated_at < immutability_time:
                                     start = float(segment_data.get("start_time", 0))
@@ -200,11 +183,9 @@ async def process_redis_to_postgres(
                                     if end < start:
                                         start, end = end, start
 
-                                    text = segment_data.get("text", "")
+                                    text = segment_data.get('text', '')
                                     if not text.strip():
-                                        segments_to_delete.setdefault(
-                                            meeting_id, set()
-                                        ).add(seg_key)
+                                        segments_to_delete.setdefault(meeting_id, set()).add(seg_key)
                                         continue
 
                                     batch_to_store.append(
@@ -214,38 +195,20 @@ async def process_redis_to_postgres(
                                                 start=start,
                                                 end=end,
                                                 text=text,
-                                                language=segment_data.get("language"),
-                                                session_uid=segment_data.get(
-                                                    "session_uid"
-                                                ),
-                                                mapped_speaker_name=segment_data.get(
-                                                    "speaker"
-                                                ),
-                                                segment_id=segment_data.get(
-                                                    "segment_id"
-                                                ),
+                                                language=segment_data.get('language'),
+                                                session_uid=segment_data.get('session_uid'),
+                                                mapped_speaker_name=segment_data.get('speaker'),
+                                                segment_id=segment_data.get('segment_id'),
                                             ),
                                             redis_key=seg_key,
                                             serialized_payload=segment_json,
                                         )
                                     )
-                            except (
-                                json.JSONDecodeError,
-                                KeyError,
-                                ValueError,
-                                TypeError,
-                            ) as e:
-                                logger.error(
-                                    f"Error processing segment {seg_key} for meeting {meeting_id}: {e}"
-                                )
-                                segments_to_delete.setdefault(meeting_id, set()).add(
-                                    seg_key
-                                )
+                            except (json.JSONDecodeError, KeyError, ValueError, TypeError) as e:
+                                logger.error(f"Error processing segment {seg_key} for meeting {meeting_id}: {e}")
+                                segments_to_delete.setdefault(meeting_id, set()).add(seg_key)
                     except Exception as e:
-                        logger.error(
-                            f"Error processing meeting {meeting_id_str}: {e}",
-                            exc_info=True,
-                        )
+                        logger.error(f"Error processing meeting {meeting_id_str}: {e}", exc_info=True)
 
                 if batch_to_store:
                     stored_segments: Dict[int, Set[str]] = {}

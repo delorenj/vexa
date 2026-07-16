@@ -54,7 +54,7 @@ logger = logging.getLogger("meeting_api.recording_finalizer")
 # ---------------------------------------------------------------------------
 
 # WebM / EBML container magic: 0x1A 0x45 0xDF 0xA3
-_WEBM_MAGIC = b"\x1a\x45\xdf\xa3"
+_WEBM_MAGIC = b"\x1A\x45\xDF\xA3"
 # WAV / RIFF container magic: "RIFF" then size (4) then "WAVE"
 _WAV_MAGIC = b"RIFF"
 _WAV_FORMAT = b"WAVE"
@@ -93,7 +93,6 @@ def _detect_format(first_chunk_head: bytes, declared_format: str) -> str:
 # ---------------------------------------------------------------------------
 # WAV concat (RIFF-aware)
 # ---------------------------------------------------------------------------
-
 
 def _parse_wav_header(buf: bytes) -> Tuple[bytes, int]:
     """Return (fmt_chunk_bytes, data_payload_length).
@@ -160,24 +159,20 @@ def _build_wav_master(chunks: List[bytes]) -> bytes:
             logger.warning(
                 "WAV chunk %d declared data size %d but body is %d bytes — "
                 "using actual body length",
-                i,
-                c_declared,
-                len(payload),
+                i, c_declared, len(payload),
             )
         payloads.append(payload)
 
     total_data = sum(len(p) for p in payloads)
     out = io.BytesIO()
-    out.write(_WAV_MAGIC)  # 0..3   "RIFF"
-    out.write(
-        struct.pack("<I", 36 + total_data)
-    )  # 4..7   RIFF size = header(36) + data
-    out.write(_WAV_FORMAT)  # 8..11  "WAVE"
-    out.write(b"fmt ")  # 12..15 "fmt "
-    out.write(struct.pack("<I", 16))  # 16..19 fmt chunk size = 16
-    out.write(fmt_chunk)  # 20..35 16-byte fmt body
-    out.write(b"data")  # 36..39 "data"
-    out.write(struct.pack("<I", total_data))  # 40..43 data chunk size
+    out.write(_WAV_MAGIC)                          # 0..3   "RIFF"
+    out.write(struct.pack("<I", 36 + total_data))  # 4..7   RIFF size = header(36) + data
+    out.write(_WAV_FORMAT)                         # 8..11  "WAVE"
+    out.write(b"fmt ")                             # 12..15 "fmt "
+    out.write(struct.pack("<I", 16))               # 16..19 fmt chunk size = 16
+    out.write(fmt_chunk)                           # 20..35 16-byte fmt body
+    out.write(b"data")                             # 36..39 "data"
+    out.write(struct.pack("<I", total_data))       # 40..43 data chunk size
     for p in payloads:
         out.write(p)
     return out.getvalue()
@@ -187,7 +182,6 @@ def _build_wav_master(chunks: List[bytes]) -> bytes:
 # WebM concat (byte-concat — chunks from a single MediaRecorder stream form
 # a valid WebM container when concatenated in seq order).
 # ---------------------------------------------------------------------------
-
 
 def _build_webm_master(chunks: List[bytes]) -> bytes:
     """Byte-concat WebM chunks.
@@ -210,7 +204,6 @@ def _build_webm_master(chunks: List[bytes]) -> bytes:
 # ---------------------------------------------------------------------------
 # Storage path helpers
 # ---------------------------------------------------------------------------
-
 
 def _chunk_prefix(storage_path: str) -> str:
     """Return the directory portion of a chunk storage_path.
@@ -240,7 +233,6 @@ def _is_master_key(key: str) -> bool:
 # Sync core (runs in a thread-pool from the async wrapper)
 # ---------------------------------------------------------------------------
 
-
 def _finalize_one_media_file_sync(
     storage: StorageClient,
     media_file_id: int | str,
@@ -267,8 +259,7 @@ def _finalize_one_media_file_sync(
     if storage.file_exists(master_key):
         logger.info(
             "[FINALIZER] master already exists, skipping: media_file_id=%s key=%s",
-            media_file_id,
-            master_key,
+            media_file_id, master_key,
         )
         return master_key
 
@@ -284,17 +275,13 @@ def _finalize_one_media_file_sync(
         logger.warning(
             "[FINALIZER] no chunks under prefix — skipping master build: "
             "media_file_id=%s prefix=%s",
-            media_file_id,
-            prefix,
+            media_file_id, prefix,
         )
         return None
 
     logger.info(
         "[FINALIZER] building master: media_file_id=%s format=%s chunks=%d prefix=%s",
-        media_file_id,
-        fmt,
-        len(chunk_keys),
-        prefix,
+        media_file_id, fmt, len(chunk_keys), prefix,
     )
 
     # Download all chunks in seq order. list_objects returns sorted
@@ -316,7 +303,7 @@ def _finalize_one_media_file_sync(
         master_bytes = _build_wav_master(chunks)
         content_type = "audio/wav"
 
-    # Never replace an existing derived master.  The HEAD above is only an
+    # Never replace an existing derived master. The HEAD above is only an
     # optimization; conditional create closes the concurrent-finalizer race.
     created = storage.upload_file_if_absent(
         master_key, master_bytes, content_type=content_type
@@ -331,11 +318,7 @@ def _finalize_one_media_file_sync(
 
     logger.info(
         "[FINALIZER] master ready: media_file_id=%s key=%s size=%d chunks=%d created=%s",
-        media_file_id,
-        master_key,
-        len(master_bytes),
-        len(chunk_keys),
-        created,
+        media_file_id, master_key, len(master_bytes), len(chunk_keys), created,
     )
     return master_key
 
@@ -343,7 +326,6 @@ def _finalize_one_media_file_sync(
 # ---------------------------------------------------------------------------
 # Public async entrypoint
 # ---------------------------------------------------------------------------
-
 
 async def finalize_recording_master(meeting_id: int, db: AsyncSession) -> None:
     """Build master.{webm|wav} from chunks in MinIO. Idempotent.
@@ -372,18 +354,24 @@ async def finalize_recording_master(meeting_id: int, db: AsyncSession) -> None:
     # Pull all in-flight Recording rows for this meeting + their MediaFiles.
     # We filter out only `failed` recordings — `in_progress`, `uploading`,
     # and `completed` are all valid finalization candidates.
-    stmt = select(Recording).where(
-        Recording.meeting_id == meeting_id,
-        Recording.status != "failed",
+    stmt = (
+        select(Recording)
+        .where(
+            Recording.meeting_id == meeting_id,
+            Recording.status != "failed",
+        )
     )
     result = await db.execute(stmt)
     recordings = result.scalars().all()
 
     if recordings:
         for rec in recordings:
-            mf_stmt = select(MediaFile).where(
-                MediaFile.recording_id == rec.id,
-                MediaFile.type.in_(("audio", "video")),
+            mf_stmt = (
+                select(MediaFile)
+                .where(
+                    MediaFile.recording_id == rec.id,
+                    MediaFile.type.in_(("audio", "video")),
+                )
             )
             mf_result = await db.execute(mf_stmt)
             media_files = mf_result.scalars().all()
@@ -415,8 +403,7 @@ async def finalize_recording_master(meeting_id: int, db: AsyncSession) -> None:
                     mf.storage_path = master_key
                     logger.info(
                         "[FINALIZER] [SQL] media_file_id=%s storage_path → master: %s",
-                        mf.id,
-                        master_key,
+                        mf.id, master_key,
                     )
                     finalized_any = True
 
@@ -426,7 +413,6 @@ async def finalize_recording_master(meeting_id: int, db: AsyncSession) -> None:
     # storage_path. We mutate the JSONB structure in place and
     # flag_modified() to force SQLAlchemy to detect the change.
     from .models import Meeting
-
     meeting_q = await db.execute(select(Meeting).where(Meeting.id == meeting_id))
     meeting = meeting_q.scalars().first()
 
@@ -474,17 +460,13 @@ async def finalize_recording_master(meeting_id: int, db: AsyncSession) -> None:
             if not mf_path or not mf_format:
                 logger.warning(
                     "[FINALIZER] [DATA] meeting_id=%s rec_idx=%s mf_idx=%s missing path/format — skipping",
-                    meeting_id,
-                    rec_idx,
-                    mf_idx,
+                    meeting_id, rec_idx, mf_idx,
                 )
                 continue
             if mf_format not in ("webm", "wav"):
                 logger.warning(
                     "[FINALIZER] [DATA] meeting_id=%s mf_id=%s unsupported format=%r — skipping",
-                    meeting_id,
-                    mf_id,
-                    mf_format,
+                    meeting_id, mf_id, mf_format,
                 )
                 continue
 
@@ -499,9 +481,7 @@ async def finalize_recording_master(meeting_id: int, db: AsyncSession) -> None:
             except Exception as fin_err:
                 logger.error(
                     "[FINALIZER] [DATA] meeting_id=%s mf_id=%s failed: %s",
-                    meeting_id,
-                    mf_id,
-                    str(fin_err)[:200],
+                    meeting_id, mf_id, str(fin_err)[:200],
                 )
                 raise
 
@@ -527,9 +507,7 @@ async def finalize_recording_master(meeting_id: int, db: AsyncSession) -> None:
             finalized_any = True
             logger.info(
                 "[FINALIZER] [DATA] meeting_id=%s mf_id=%s storage_path → master: %s",
-                meeting_id,
-                mf_id,
-                master_key,
+                meeting_id, mf_id, master_key,
             )
 
         rec_payload["media_files"] = media_files
@@ -539,7 +517,6 @@ async def finalize_recording_master(meeting_id: int, db: AsyncSession) -> None:
         meeting_data["recordings"] = rec_list
         meeting.data = meeting_data
         from sqlalchemy.orm.attributes import flag_modified
-
         flag_modified(meeting, "data")
         await db.commit()
         logger.info(
@@ -550,5 +527,4 @@ async def finalize_recording_master(meeting_id: int, db: AsyncSession) -> None:
 
 def _now_iso() -> str:
     from datetime import datetime
-
     return datetime.utcnow().isoformat()

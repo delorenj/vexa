@@ -2,7 +2,6 @@
 
 Tests create_transcription_object and the Redis-to-Postgres background processor.
 """
-
 import pytest
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,14 +13,9 @@ class TestCreateTranscriptionObject:
         from meeting_api.collector.db_writer import create_transcription_object
 
         t = create_transcription_object(
-            meeting_id=1,
-            start=0.0,
-            end=5.0,
-            text="Hello world",
-            language="en",
-            session_uid="sess-1",
-            mapped_speaker_name="Alice",
-            segment_id="seg-1",
+            meeting_id=1, start=0.0, end=5.0, text="Hello world",
+            language="en", session_uid="sess-1", mapped_speaker_name="Alice",
+            segment_id="seg-1"
         )
 
         assert t.meeting_id == 1
@@ -38,13 +32,8 @@ class TestCreateTranscriptionObject:
         from meeting_api.collector.db_writer import create_transcription_object
 
         t = create_transcription_object(
-            meeting_id=1,
-            start=0.0,
-            end=1.0,
-            text="text",
-            language=None,
-            session_uid=None,
-            mapped_speaker_name=None,
+            meeting_id=1, start=0.0, end=1.0, text="text",
+            language=None, session_uid=None, mapped_speaker_name=None
         )
 
         assert t.language is None
@@ -155,13 +144,9 @@ class TestProcessRedisToPostgres:
         mock_redis.hgetall = AsyncMock(return_value={})
 
         with patch("meeting_api.collector.db_writer.BACKGROUND_TASK_INTERVAL", 0):
-            with patch(
-                "meeting_api.collector.db_writer.async_session_local"
-            ) as mock_session_ctx:
+            with patch("meeting_api.collector.db_writer.async_session_local") as mock_session_ctx:
                 mock_db = AsyncMock()
-                mock_session_ctx.return_value.__aenter__ = AsyncMock(
-                    return_value=mock_db
-                )
+                mock_session_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_db)
                 mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
 
                 task = asyncio.create_task(process_redis_to_postgres(mock_redis))
@@ -180,34 +165,23 @@ class TestProcessRedisToPostgres:
 
         old_time = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat()
         segment_data = {
-            "text": "Hello",
-            "start_time": 0.0,
-            "end_time": 5.0,
-            "language": "en",
-            "updated_at": old_time,
-            "session_uid": "sess-1",
-            "speaker": "Alice",
-            "segment_id": "seg-1",
+            "text": "Hello", "start_time": 0.0, "end_time": 5.0,
+            "language": "en", "updated_at": old_time,
+            "session_uid": "sess-1", "speaker": "Alice", "segment_id": "seg-1"
         }
         mock_redis.smembers = AsyncMock(return_value={"1"})
         mock_redis.hgetall = AsyncMock(return_value={"seg-1": json.dumps(segment_data)})
 
         with patch("meeting_api.collector.db_writer.BACKGROUND_TASK_INTERVAL", 0):
             with patch("meeting_api.collector.db_writer.IMMUTABILITY_THRESHOLD", 30):
-                with patch(
-                    "meeting_api.collector.db_writer.async_session_local"
-                ) as mock_session_ctx:
+                with patch("meeting_api.collector.db_writer.async_session_local") as mock_session_ctx:
                     mock_db = AsyncMock()
                     insert_result = MagicMock()
                     insert_result.first.return_value = (1,)
                     mock_db.execute = AsyncMock(return_value=insert_result)
                     mock_db.commit = AsyncMock()
-                    mock_session_ctx.return_value.__aenter__ = AsyncMock(
-                        return_value=mock_db
-                    )
-                    mock_session_ctx.return_value.__aexit__ = AsyncMock(
-                        return_value=False
-                    )
+                    mock_session_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_db)
+                    mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
 
                     task = asyncio.create_task(process_redis_to_postgres(mock_redis))
                     await asyncio.sleep(0.15)
@@ -345,34 +319,21 @@ class TestProcessRedisToPostgres:
 
         old_time = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat()
         segment_data = {
-            "text": "   ",
-            "start_time": 0.0,
-            "end_time": 1.0,
-            "language": "en",
-            "updated_at": old_time,
-            "session_uid": "sess-1",
-            "speaker": "Alice",
-            "segment_id": "seg-empty",
+            "text": "   ", "start_time": 0.0, "end_time": 1.0,
+            "language": "en", "updated_at": old_time,
+            "session_uid": "sess-1", "speaker": "Alice", "segment_id": "seg-empty"
         }
         mock_redis.smembers = AsyncMock(return_value={"1"})
-        mock_redis.hgetall = AsyncMock(
-            return_value={"seg-empty": json.dumps(segment_data)}
-        )
+        mock_redis.hgetall = AsyncMock(return_value={"seg-empty": json.dumps(segment_data)})
 
         with patch("meeting_api.collector.db_writer.BACKGROUND_TASK_INTERVAL", 0):
             with patch("meeting_api.collector.db_writer.IMMUTABILITY_THRESHOLD", 30):
-                with patch(
-                    "meeting_api.collector.db_writer.async_session_local"
-                ) as mock_session_ctx:
+                with patch("meeting_api.collector.db_writer.async_session_local") as mock_session_ctx:
                     mock_db = AsyncMock()
                     mock_db.execute = AsyncMock()
                     mock_db.commit = AsyncMock()
-                    mock_session_ctx.return_value.__aenter__ = AsyncMock(
-                        return_value=mock_db
-                    )
-                    mock_session_ctx.return_value.__aexit__ = AsyncMock(
-                        return_value=False
-                    )
+                    mock_session_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_db)
+                    mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
 
                     task = asyncio.create_task(process_redis_to_postgres(mock_redis))
                     await asyncio.sleep(0.15)
@@ -392,14 +353,10 @@ class TestProcessRedisToPostgres:
         mock_redis.hgetall = AsyncMock(return_value={"bad-seg": "not{valid json"})
 
         with patch("meeting_api.collector.db_writer.BACKGROUND_TASK_INTERVAL", 0):
-            with patch(
-                "meeting_api.collector.db_writer.async_session_local"
-            ) as mock_session_ctx:
+            with patch("meeting_api.collector.db_writer.async_session_local") as mock_session_ctx:
                 mock_db = AsyncMock()
                 mock_db.commit = AsyncMock()
-                mock_session_ctx.return_value.__aenter__ = AsyncMock(
-                    return_value=mock_db
-                )
+                mock_session_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_db)
                 mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
 
                 task = asyncio.create_task(process_redis_to_postgres(mock_redis))
@@ -414,13 +371,8 @@ class TestProcessRedisToPostgres:
         from meeting_api.collector.db_writer import create_transcription_object
 
         t = create_transcription_object(
-            meeting_id=1,
-            start=5.0,
-            end=0.0,
-            text="test",
-            language=None,
-            session_uid=None,
-            mapped_speaker_name=None,
+            meeting_id=1, start=5.0, end=0.0,
+            text="test", language=None, session_uid=None, mapped_speaker_name=None
         )
         assert t.start_time == 5.0
         assert t.end_time == 0.0

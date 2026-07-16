@@ -53,18 +53,14 @@ def set_aggregation_failure_class(meeting: Meeting, cls: str) -> None:
         AggregationFailureClass.USER_MEANINGFUL,
     }
     if cls not in valid:
-        raise ValueError(
-            f"Invalid aggregation_failure_class: {cls!r}; must be one of {valid}"
-        )
+        raise ValueError(f"Invalid aggregation_failure_class: {cls!r}; must be one of {valid}")
     data = dict(meeting.data or {})
     data["aggregation_failure_class"] = cls
     from datetime import datetime
-
     data["aggregation_last_retry_at"] = datetime.utcnow().isoformat()
     data["aggregation_retry_count"] = (data.get("aggregation_retry_count") or 0) + 1
     meeting.data = data
     from sqlalchemy.orm.attributes import flag_modified
-
     flag_modified(meeting, "data")
 
 
@@ -77,7 +73,6 @@ def clear_aggregation_failure_class(meeting: Meeting) -> None:
         del data["aggregation_failure_class"]
         meeting.data = data
         from sqlalchemy.orm.attributes import flag_modified
-
         flag_modified(meeting, "data")
 
 
@@ -106,9 +101,7 @@ async def aggregate_transcription(meeting: Meeting, db: AsyncSession):
     """
     meeting_id = meeting.id
     try:
-        collector_url = (
-            f"{TRANSCRIPTION_COLLECTOR_URL}/internal/transcripts/{meeting_id}"
-        )
+        collector_url = f"{TRANSCRIPTION_COLLECTOR_URL}/internal/transcripts/{meeting_id}"
         internal_secret = os.getenv("INTERNAL_API_SECRET", "")
         headers = {"X-Internal-Secret": internal_secret} if internal_secret else {}
         async with httpx.AsyncClient() as client:
@@ -120,9 +113,7 @@ async def aggregate_transcription(meeting: Meeting, db: AsyncSession):
                 f"Pack H: tx-gateway returned {response.status_code} for meeting {meeting_id} "
                 f"— transient infra, retrying via sweep"
             )
-            set_aggregation_failure_class(
-                meeting, AggregationFailureClass.TRANSIENT_INFRA
-            )
+            set_aggregation_failure_class(meeting, AggregationFailureClass.TRANSIENT_INFRA)
             await db.commit()
             return False
         if response.status_code != 200:
@@ -131,9 +122,7 @@ async def aggregate_transcription(meeting: Meeting, db: AsyncSession):
                 f"Pack H: tx-gateway returned {response.status_code} for meeting {meeting_id} "
                 f"— permanent infra failure (operator action required)"
             )
-            set_aggregation_failure_class(
-                meeting, AggregationFailureClass.PERMANENT_INFRA
-            )
+            set_aggregation_failure_class(meeting, AggregationFailureClass.PERMANENT_INFRA)
             await db.commit()
             return False
 
@@ -167,7 +156,6 @@ async def aggregate_transcription(meeting: Meeting, db: AsyncSession):
         if changed:
             meeting.data = existing_data
             from sqlalchemy.orm.attributes import flag_modified
-
             flag_modified(meeting, "data")
             logger.info(f"Aggregated transcription data for meeting {meeting_id}")
 
@@ -209,46 +197,32 @@ async def fire_post_meeting_hooks(meeting: Meeting, db: AsyncSession):
     # Resolve real email from users table — billing hooks need it to meter usage
     try:
         from admin_models.models import User
-
-        user = (
-            (await db.execute(select(User).where(User.id == meeting.user_id)))
-            .scalars()
-            .first()
-        )
+        user = (await db.execute(select(User).where(User.id == meeting.user_id))).scalars().first()
         if not user or not user.email:
-            logger.error(
-                f"Cannot resolve email for user {meeting.user_id} — skipping billing hook"
-            )
+            logger.error(f"Cannot resolve email for user {meeting.user_id} — skipping billing hook")
             return
         user_email = user.email
     except Exception as e:
-        logger.error(
-            f"DB error resolving email for user {meeting.user_id} — skipping billing hook: {e}"
-        )
+        logger.error(f"DB error resolving email for user {meeting.user_id} — skipping billing hook: {e}")
         return
 
     duration_seconds = (meeting.end_time - meeting.start_time).total_seconds()
     meeting_data = meeting.data or {}
 
-    payload = build_envelope(
-        "meeting.completed",
-        {
-            "meeting": {
-                "id": meeting.id,
-                "user_id": meeting.user_id,
-                "user_email": user_email,
-                "platform": meeting.platform,
-                "status": meeting.status,
-                "duration_seconds": duration_seconds,
-                "start_time": meeting.start_time.isoformat(),
-                "end_time": meeting.end_time.isoformat(),
-                "created_at": meeting.created_at.isoformat()
-                if meeting.created_at
-                else None,
-                "transcription_enabled": meeting_data.get("transcribe_enabled", False),
-            },
+    payload = build_envelope("meeting.completed", {
+        "meeting": {
+            "id": meeting.id,
+            "user_id": meeting.user_id,
+            "user_email": user_email,
+            "platform": meeting.platform,
+            "status": meeting.status,
+            "duration_seconds": duration_seconds,
+            "start_time": meeting.start_time.isoformat(),
+            "end_time": meeting.end_time.isoformat(),
+            "created_at": meeting.created_at.isoformat() if meeting.created_at else None,
+            "transcription_enabled": meeting_data.get("transcribe_enabled", False),
         },
-    )
+    })
 
     for hook_url in POST_MEETING_HOOKS:
         await deliver(
@@ -298,9 +272,7 @@ async def finalize_in_progress_recordings(meeting: Meeting, db: AsyncSession) ->
             continue
         rec_payload = dict(rec)
         rec_payload["status"] = RecordingStatus.COMPLETED.value
-        rec_payload["completed_at"] = (
-            rec_payload.get("completed_at") or _dt.utcnow().isoformat()
-        )
+        rec_payload["completed_at"] = rec_payload.get("completed_at") or _dt.utcnow().isoformat()
         # Flip is_final on every media_files entry so consumers see the
         # recording as done.
         media_files = list(rec_payload.get("media_files") or [])
@@ -325,8 +297,7 @@ async def finalize_in_progress_recordings(meeting: Meeting, db: AsyncSession) ->
         attributes.flag_modified(meeting, "data")
         logger.info(
             "[Bug-B-Fix] post_meeting_reconciler finalized recordings for meeting %s: count=%s",
-            meeting.id,
-            finalized_count,
+            meeting.id, finalized_count,
         )
     return finalized_count
 
@@ -349,14 +320,11 @@ async def run_all_tasks(meeting_id: int):
                 if count > 0:
                     await db.commit()
     except Exception as e:
-        logger.error(
-            f"Recording finalization failed for meeting {meeting_id}: {e}",
-            exc_info=True,
-        )
+        logger.error(f"Recording finalization failed for meeting {meeting_id}: {e}", exc_info=True)
 
     # Task 1: Recover a missing final transcript from the completed master.
     # The durable service performs its own terminal/transcription-enabled/
-    # zero-row eligibility checks.  It runs only after both the exit callback's
+    # zero-row eligibility checks. It runs only after both the exit callback's
     # master finalizer and Task 0's metadata reconciliation had their chance.
     try:
         from .deferred_transcription import request_deferred_transcription
@@ -373,8 +341,8 @@ async def run_all_tasks(meeting_id: int):
         )
     except Exception as e:
         # Enqueue/attempt state is durable whenever the service reached its
-        # first transaction.  The periodic sweep also discovers a bounded
-        # recent window for crashes before enqueue.
+        # first transaction. The periodic sweep discovers marked meetings if
+        # the process exited before that transaction.
         logger.error(
             "Deferred transcription recovery failed for meeting %s: error_type=%s",
             meeting_id,
@@ -391,10 +359,7 @@ async def run_all_tasks(meeting_id: int):
             await aggregate_transcription(meeting, db)
             await db.commit()
     except Exception as e:
-        logger.error(
-            f"Transcription aggregation failed for meeting {meeting_id}: {e}",
-            exc_info=True,
-        )
+        logger.error(f"Transcription aggregation failed for meeting {meeting_id}: {e}", exc_info=True)
 
     # Task 3: Send completion webhook to user (makes HTTP call to user's endpoint)
     try:
@@ -404,9 +369,7 @@ async def run_all_tasks(meeting_id: int):
                 await send_completion_webhook(meeting, db)
                 await db.commit()
     except Exception as e:
-        logger.error(
-            f"Completion webhook failed for meeting {meeting_id}: {e}", exc_info=True
-        )
+        logger.error(f"Completion webhook failed for meeting {meeting_id}: {e}", exc_info=True)
 
     # Task 4: Fire internal post-meeting hooks (makes HTTP calls to hook URLs)
     try:
@@ -416,16 +379,12 @@ async def run_all_tasks(meeting_id: int):
                 await fire_post_meeting_hooks(meeting, db)
                 await db.commit()
     except Exception as e:
-        logger.error(
-            f"Post-meeting hooks failed for meeting {meeting_id}: {e}", exc_info=True
-        )
+        logger.error(f"Post-meeting hooks failed for meeting {meeting_id}: {e}", exc_info=True)
 
     logger.info(f"Post-meeting tasks completed for meeting {meeting_id}")
 
 
-async def run_status_webhook_task(
-    meeting_id: int, status_change_info: Optional[dict] = None
-):
+async def run_status_webhook_task(meeting_id: int, status_change_info: Optional[dict] = None):
     """Run status webhook — short-lived DB session, HTTP call outside session."""
     from .webhooks import send_status_webhook
 
@@ -438,6 +397,4 @@ async def run_status_webhook_task(
             await send_status_webhook(meeting, db, status_change_info)
             await db.commit()
     except Exception as e:
-        logger.error(
-            f"Error in status webhook for meeting {meeting_id}: {e}", exc_info=True
-        )
+        logger.error(f"Error in status webhook for meeting {meeting_id}: {e}", exc_info=True)

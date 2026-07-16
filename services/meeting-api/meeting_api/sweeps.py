@@ -21,7 +21,6 @@ counter increments here when metrics infra ships.
 Pattern mirrors webhook_retry_worker.py — same shape, different
 responsibility. Spawned from main.py startup alongside the retry worker.
 """
-
 from __future__ import annotations
 
 import asyncio
@@ -72,11 +71,7 @@ async def _sweep_stale_stopping(
     (status is already terminal).
     """
     from datetime import datetime, timedelta
-    from .meetings import (
-        update_meeting_status,
-        publish_meeting_status_change,
-        get_redis,
-    )
+    from .meetings import update_meeting_status, publish_meeting_status_change, get_redis
 
     threshold = datetime.utcnow() - timedelta(seconds=STALE_STOPPING_THRESHOLD_SECONDS)
     swept = 0
@@ -104,7 +99,6 @@ async def _sweep_stale_stopping(
                 # applies. If the meeting genuinely had no segments, this
                 # routes to STOPPED_WITH_NO_AUDIO; if it ran clean, STOPPED.
                 from .callbacks import _classify_stopped_exit
-
                 target_status, classified_reason = await _classify_stopped_exit(
                     meeting, db, MeetingCompletionReason.STOPPED
                 )
@@ -176,7 +170,6 @@ async def _sweep_aggregation_retry(
 
     async with db_session_factory() as db:
         from sqlalchemy import text
-
         # Use JSONB query — meetings.data->>'aggregation_failure_class' = 'transient_infra'
         stmt = text("""
             SELECT id FROM meetings
@@ -308,9 +301,7 @@ async def start_sweeps(
     global _stop_event, sweep_iterations, sweep_last_iteration_at
     _stop_event = asyncio.Event()
 
-    logger.info(
-        "[sweeps] Starting meeting-api idle sweeps loop (Pack E.3.2 + H.4 + D.2)"
-    )
+    logger.info("[sweeps] Starting meeting-api idle sweeps loop (Pack E.3.2 + H.4 + D.2)")
 
     while not _stop_event.is_set():
         sweep_iterations += 1
@@ -325,10 +316,7 @@ async def start_sweeps(
                     f"(operators should investigate why exit-callback path failed)"
                 )
         except Exception as e:
-            logger.error(
-                f"[sweeps] iteration {sweep_iterations} stale-stopping error: {e}",
-                exc_info=True,
-            )
+            logger.error(f"[sweeps] iteration {sweep_iterations} stale-stopping error: {e}", exc_info=True)
 
         try:
             retried = await _sweep_aggregation_retry(db_session_factory)
@@ -338,10 +326,7 @@ async def start_sweeps(
                     f"successfully retried {retried} aggregation_failed rows (Pack H.4)"
                 )
         except Exception as e:
-            logger.error(
-                f"[sweeps] iteration {sweep_iterations} aggregation-retry error: {e}",
-                exc_info=True,
-            )
+            logger.error(f"[sweeps] iteration {sweep_iterations} aggregation-retry error: {e}", exc_info=True)
 
         try:
             stop_summary = await _sweep_container_stops()
@@ -382,9 +367,7 @@ async def start_sweeps(
 
         # Wait for POLL_INTERVAL or until stopped.
         try:
-            await asyncio.wait_for(
-                _stop_event.wait(), timeout=STALE_STOPPING_POLL_INTERVAL
-            )
+            await asyncio.wait_for(_stop_event.wait(), timeout=STALE_STOPPING_POLL_INTERVAL)
             break  # stop_event was set
         except asyncio.TimeoutError:
             pass  # normal — poll again

@@ -1,14 +1,7 @@
 import sqlalchemy
 from sqlalchemy import (
-    Column,
-    String,
-    Text,
-    Integer,
-    DateTime,
-    Float,
-    ForeignKey,
-    Index,
-    UniqueConstraint,
+    Column, String, Text, Integer, DateTime, Float,
+    ForeignKey, Index, UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func, text
@@ -32,7 +25,7 @@ class Meeting(Base):
     user_id = Column(Integer, nullable=False, index=True)
     platform = Column(String(100), nullable=False)
     platform_specific_id = Column(String(255), index=True, nullable=True)
-    status = Column(String(50), nullable=False, default="requested", index=True)
+    status = Column(String(50), nullable=False, default='requested', index=True)
     bot_container_id = Column(String(255), nullable=True)
     start_time = Column(DateTime, nullable=True)
     end_time = Column(DateTime, nullable=True)
@@ -41,22 +34,13 @@ class Meeting(Base):
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
     transcriptions = relationship("Transcription", back_populates="meeting")
-    sessions = relationship(
-        "MeetingSession", back_populates="meeting", cascade="all, delete-orphan"
-    )
-    recordings = relationship(
-        "Recording", back_populates="meeting", cascade="all, delete-orphan"
-    )
+    sessions = relationship("MeetingSession", back_populates="meeting", cascade="all, delete-orphan")
+    recordings = relationship("Recording", back_populates="meeting", cascade="all, delete-orphan")
 
     __table_args__ = (
-        Index(
-            "ix_meeting_user_platform_native_id_created_at",
-            "user_id",
-            "platform",
-            "platform_specific_id",
-            "created_at",
-        ),
-        Index("ix_meeting_data_gin", "data", postgresql_using="gin"),
+        Index('ix_meeting_user_platform_native_id_created_at',
+              'user_id', 'platform', 'platform_specific_id', 'created_at'),
+        Index('ix_meeting_data_gin', 'data', postgresql_using='gin'),
     )
 
     @property
@@ -71,14 +55,11 @@ class Meeting(Base):
     def constructed_meeting_url(self) -> Optional[str]:
         if self.platform and self.platform_specific_id:
             passcode = (
-                (self.data or {}).get("passcode")
-                if isinstance(self.data, dict)
-                else None
+                (self.data or {}).get('passcode')
+                if isinstance(self.data, dict) else None
             )
             return Platform.construct_meeting_url(
-                self.platform,
-                self.platform_specific_id,
-                passcode=passcode,
+                self.platform, self.platform_specific_id, passcode=passcode,
             )
         return None
 
@@ -100,33 +81,26 @@ class Transcription(Base):
     meeting = relationship("Meeting", back_populates="transcriptions")
 
     __table_args__ = (
-        Index("ix_transcription_meeting_start", "meeting_id", "start_time"),
-        Index(
-            "ix_transcription_meeting_segment",
-            "meeting_id",
-            "segment_id",
-            unique=True,
-            postgresql_where=segment_id.isnot(None),
-        ),
+        Index('ix_transcription_meeting_start', 'meeting_id', 'start_time'),
+        Index('ix_transcription_meeting_segment', 'meeting_id', 'segment_id',
+              unique=True, postgresql_where=segment_id.isnot(None)),
     )
 
 
 class MeetingSession(Base):
-    __tablename__ = "meeting_sessions"
+    __tablename__ = 'meeting_sessions'
 
     id = Column(Integer, primary_key=True, index=True)
-    meeting_id = Column(Integer, ForeignKey("meetings.id"), nullable=False, index=True)
+    meeting_id = Column(Integer, ForeignKey('meetings.id'), nullable=False, index=True)
     session_uid = Column(String, nullable=False, index=True)
     session_start_time = Column(
-        sqlalchemy.DateTime(timezone=True),
-        nullable=False,
-        server_default=func.now(),
+        sqlalchemy.DateTime(timezone=True), nullable=False, server_default=func.now(),
     )
 
     meeting = relationship("Meeting", back_populates="sessions")
 
     __table_args__ = (
-        UniqueConstraint("meeting_id", "session_uid", name="_meeting_session_uc"),
+        UniqueConstraint('meeting_id', 'session_uid', name='_meeting_session_uc'),
     )
 
 
@@ -137,20 +111,18 @@ class Recording(Base):
     meeting_id = Column(Integer, ForeignKey("meetings.id"), nullable=True, index=True)
     user_id = Column(Integer, nullable=False, index=True)
     session_uid = Column(String, nullable=True, index=True)
-    source = Column(String(50), nullable=False, default="bot")
-    status = Column(String(50), nullable=False, default="in_progress", index=True)
+    source = Column(String(50), nullable=False, default='bot')
+    status = Column(String(50), nullable=False, default='in_progress', index=True)
     error_message = Column(Text, nullable=True)
     created_at = Column(DateTime, server_default=func.now(), index=True)
     completed_at = Column(DateTime, nullable=True)
 
     meeting = relationship("Meeting", back_populates="recordings")
-    media_files = relationship(
-        "MediaFile", back_populates="recording", cascade="all, delete-orphan"
-    )
+    media_files = relationship("MediaFile", back_populates="recording", cascade="all, delete-orphan")
 
     __table_args__ = (
-        Index("ix_recording_meeting_session", "meeting_id", "session_uid"),
-        Index("ix_recording_user_created", "user_id", "created_at"),
+        Index('ix_recording_meeting_session', 'meeting_id', 'session_uid'),
+        Index('ix_recording_user_created', 'user_id', 'created_at'),
     )
 
 
@@ -158,21 +130,16 @@ class MediaFile(Base):
     __tablename__ = "media_files"
 
     id = Column(Integer, primary_key=True, index=True)
-    recording_id = Column(
-        Integer, ForeignKey("recordings.id"), nullable=False, index=True
-    )
+    recording_id = Column(Integer, ForeignKey("recordings.id"), nullable=False, index=True)
     type = Column(String(50), nullable=False)
     format = Column(String(20), nullable=False)
     storage_path = Column(String(1024), nullable=False)
-    storage_backend = Column(String(50), nullable=False, default="minio")
+    storage_backend = Column(String(50), nullable=False, default='minio')
     file_size_bytes = Column(Integer, nullable=True)
     duration_seconds = Column(Float, nullable=True)
     extra_metadata = Column(
-        "metadata",
-        JSONB,
-        nullable=False,
-        server_default=text("'{}'::jsonb"),
-        default=lambda: {},
+        "metadata", JSONB, nullable=False,
+        server_default=text("'{}'::jsonb"), default=lambda: {},
     )
     created_at = Column(DateTime, server_default=func.now())
 
@@ -190,7 +157,7 @@ class CalendarEvent(Base):
     end_time = Column(sqlalchemy.DateTime(timezone=True), nullable=True)
     meeting_url = Column(Text, nullable=True)
     platform = Column(Text, nullable=True)
-    status = Column(Text, nullable=False, server_default="pending", default="pending")
+    status = Column(Text, nullable=False, server_default='pending', default='pending')
     meeting_id = Column(Integer, ForeignKey("meetings.id"), nullable=True)
     sync_token = Column(Text, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
@@ -198,9 +165,7 @@ class CalendarEvent(Base):
     meeting = relationship("Meeting")
 
     __table_args__ = (
-        UniqueConstraint(
-            "user_id", "external_event_id", name="uq_calendar_event_user_ext_id"
-        ),
-        Index("ix_calendar_events_start_time", "start_time"),
-        Index("ix_calendar_events_status", "status"),
+        UniqueConstraint('user_id', 'external_event_id', name='uq_calendar_event_user_ext_id'),
+        Index('ix_calendar_events_start_time', 'start_time'),
+        Index('ix_calendar_events_status', 'status'),
     )

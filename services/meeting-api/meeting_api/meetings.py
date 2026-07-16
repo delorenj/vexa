@@ -19,15 +19,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 import redis.asyncio as aioredis
-from fastapi import (
-    APIRouter,
-    BackgroundTasks,
-    Depends,
-    HTTPException,
-    Request,
-    Response,
-    status,
-)
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, desc, func, text as sa_text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -84,7 +76,6 @@ def get_redis() -> Optional[aioredis.Redis]:
 # Helpers
 # ---------------------------------------------------------------------------
 
-
 def _b64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
@@ -116,16 +107,10 @@ def mint_meeting_token(
         "jti": str(uuid_lib.uuid4()),
     }
 
-    header_b64 = _b64url_encode(
-        json.dumps(header, separators=(",", ":")).encode("utf-8")
-    )
-    payload_b64 = _b64url_encode(
-        json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    )
+    header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
-    signature = hmac.new(
-        secret.encode("utf-8"), signing_input, digestmod="sha256"
-    ).digest()
+    signature = hmac.new(secret.encode("utf-8"), signing_input, digestmod="sha256").digest()
     signature_b64 = _b64url_encode(signature)
 
     return f"{header_b64}.{payload_b64}.{signature_b64}"
@@ -146,16 +131,18 @@ async def update_meeting_status(
     Uses SELECT FOR UPDATE to prevent TOCTOU race on concurrent callbacks.
     """
     # Fix 4: Re-fetch with row lock to prevent concurrent callback race
-    locked_stmt = select(Meeting).where(Meeting.id == meeting.id).with_for_update()
+    locked_stmt = (
+        select(Meeting)
+        .where(Meeting.id == meeting.id)
+        .with_for_update()
+    )
     result = await db.execute(locked_stmt)
     meeting = result.scalar_one()
 
     try:
         current_status = MeetingStatus(meeting.status)
     except ValueError:
-        logger.warning(
-            f"Invalid meeting status '{meeting.status}' for meeting {meeting.id}, normalizing to 'failed'"
-        )
+        logger.warning(f"Invalid meeting status '{meeting.status}' for meeting {meeting.id}, normalizing to 'failed'")
         current_status = MeetingStatus.FAILED
         meeting.status = MeetingStatus.FAILED.value
         await db.commit()
@@ -176,9 +163,7 @@ async def update_meeting_status(
                 f"(documented race; benign no-op; see callbacks.py:217)"
             )
             return True
-        logger.warning(
-            f"Invalid status transition '{current_status.value}' -> '{new_status.value}' for meeting {meeting.id}"
-        )
+        logger.warning(f"Invalid status transition '{current_status.value}' -> '{new_status.value}' for meeting {meeting.id}")
         return False
 
     old_status = meeting.status
@@ -284,11 +269,7 @@ async def update_meeting_status(
 
     # Cancel scheduler timeout job when reaching terminal state
     if new_status in (MeetingStatus.COMPLETED, MeetingStatus.FAILED):
-        job_id = (
-            (meeting.data or {}).get("scheduler_job_id")
-            if isinstance(meeting.data, dict)
-            else None
-        )
+        job_id = (meeting.data or {}).get("scheduler_job_id") if isinstance(meeting.data, dict) else None
         if job_id:
             asyncio.create_task(_cancel_bot_timeout(job_id, meeting.id))
 
@@ -313,11 +294,7 @@ async def publish_meeting_status_change(
             status_payload["data"] = extra_data
         payload = {
             "type": "meeting.status",
-            "meeting": {
-                "id": meeting_id,
-                "platform": platform,
-                "native_id": native_meeting_id,
-            },
+            "meeting": {"id": meeting_id, "platform": platform, "native_id": native_meeting_id},
             "payload": status_payload,
             "user_id": user_id,
             "ts": datetime.utcnow().isoformat(),
@@ -353,7 +330,6 @@ async def schedule_status_webhook_task(
 def _get_httpx_client() -> httpx.AsyncClient:
     """Return the shared httpx client from app.state, or a fallback."""
     from .main import app
-
     client = getattr(app.state, "httpx_client", None)
     if client is None:
         # Fallback for cases where app hasn't started yet (tests, etc.)
@@ -396,14 +372,10 @@ async def _schedule_bot_timeout(
         if resp.status_code == 201:
             job = resp.json()
             job_id = job.get("job_id")
-            logger.info(
-                f"Scheduled bot timeout job {job_id} for meeting {meeting_id} (max_bot_time={max_bot_time_ms}ms)"
-            )
+            logger.info(f"Scheduled bot timeout job {job_id} for meeting {meeting_id} (max_bot_time={max_bot_time_ms}ms)")
             return job_id
         else:
-            logger.error(
-                f"Failed to schedule bot timeout: HTTP {resp.status_code}: {resp.text}"
-            )
+            logger.error(f"Failed to schedule bot timeout: HTTP {resp.status_code}: {resp.text}")
             return None
     except Exception as e:
         logger.error(f"Failed to schedule bot timeout for meeting {meeting_id}: {e}")
@@ -421,9 +393,7 @@ async def _cancel_bot_timeout(job_id: str, meeting_id: int) -> None:
         if resp.status_code in (200, 404):
             logger.info(f"Cancelled bot timeout job {job_id} for meeting {meeting_id}")
         else:
-            logger.warning(
-                f"Failed to cancel bot timeout job {job_id}: HTTP {resp.status_code}"
-            )
+            logger.warning(f"Failed to cancel bot timeout job {job_id}: HTTP {resp.status_code}")
     except Exception as e:
         logger.error(f"Failed to cancel bot timeout for meeting {meeting_id}: {e}")
 
@@ -452,10 +422,7 @@ async def _spawn_via_runtime_api(
         if resp.status_code == 201:
             return resp.json()
         elif resp.status_code == 429:
-            raise HTTPException(
-                status_code=429,
-                detail=resp.json().get("detail", "Concurrency limit reached"),
-            )
+            raise HTTPException(status_code=429, detail=resp.json().get("detail", "Concurrency limit reached"))
         else:
             logger.error(f"Runtime API returned {resp.status_code}: {resp.text}")
             return None
@@ -560,9 +527,7 @@ async def _get_running_bots_from_runtime(user_id: int) -> list:
                             "platform": meeting.platform,
                             "native_meeting_id": meeting.platform_specific_id,
                             "data": dict(meeting.data) if meeting.data else {},
-                            "start_time": meeting.start_time.isoformat()
-                            if meeting.start_time
-                            else None,
+                            "start_time": meeting.start_time.isoformat() if meeting.start_time else None,
                             "status": meeting.status,
                             "id": meeting.id,
                         }
@@ -590,41 +555,31 @@ async def _get_running_bots_from_runtime(user_id: int) -> list:
         created_at = None
         if c.get("created_at"):
             try:
-                created_at = datetime.fromtimestamp(
-                    c["created_at"], timezone.utc
-                ).isoformat()
+                created_at = datetime.fromtimestamp(c["created_at"], timezone.utc).isoformat()
             except Exception:
                 pass
 
-        safe_data = (
-            {k: v for k, v in meeting_data.items() if k != "webhook_secret"}
-            if meeting_data
-            else {}
-        )
+        safe_data = {k: v for k, v in meeting_data.items() if k != "webhook_secret"} if meeting_data else {}
 
-        bots_status.append(
-            {
-                "container_id": c.get("container_id"),
-                "container_name": name,
-                "platform": mdata.get("platform"),
-                "native_meeting_id": mdata.get("native_meeting_id"),
-                "status": "running",
-                "normalized_status": "Up",
-                "created_at": created_at,
-                "start_time": mdata.get("start_time"),
-                "labels": {},
-                "meeting_id_from_name": meeting_id_from_name,
-                "meeting_status": mdata.get("status"),
-                "data": safe_data,
-            }
-        )
+        bots_status.append({
+            "container_id": c.get("container_id"),
+            "container_name": name,
+            "platform": mdata.get("platform"),
+            "native_meeting_id": mdata.get("native_meeting_id"),
+            "status": "running",
+            "normalized_status": "Up",
+            "created_at": created_at,
+            "start_time": mdata.get("start_time"),
+            "labels": {},
+            "meeting_id_from_name": meeting_id_from_name,
+            "meeting_status": mdata.get("status"),
+            "data": safe_data,
+        })
 
     return bots_status
 
 
-async def _delayed_container_stop(
-    container_name: str, meeting_id: int, delay_seconds: int = BOT_STOP_DELAY_SECONDS
-):
+async def _delayed_container_stop(container_name: str, meeting_id: int, delay_seconds: int = BOT_STOP_DELAY_SECONDS):
     """Enqueue a delayed container-stop intent onto the durable outbox.
 
     v0.10.5 Pack D.2 (#266) — REPLACED the in-process `asyncio.sleep + stop`
@@ -698,17 +653,11 @@ async def _delayed_container_stop(
                 await redis_client.delete(f"browser_session:{session_token_for_redis}")
             await redis_client.delete(f"browser_session:{meeting_id_for_redis}")
     except Exception as e:
-        logger.error(
-            f"[Delayed Stop] Finalizer error for meeting {meeting_id}: {e}",
-            exc_info=True,
-        )
+        logger.error(f"[Delayed Stop] Finalizer error for meeting {meeting_id}: {e}", exc_info=True)
 
 
 async def _find_active_meeting(
-    db: AsyncSession,
-    user_id: int,
-    platform_value: str,
-    native_meeting_id: str,
+    db: AsyncSession, user_id: int, platform_value: str, native_meeting_id: str,
 ) -> Meeting:
     stmt = (
         select(Meeting)
@@ -732,10 +681,7 @@ async def _find_active_meeting(
 
 
 async def _find_meeting_any_status(
-    db: AsyncSession,
-    user_id: int,
-    platform_value: str,
-    native_meeting_id: str,
+    db: AsyncSession, user_id: int, platform_value: str, native_meeting_id: str,
 ) -> Meeting:
     """Like _find_active_meeting but returns the most recent meeting regardless of status."""
     stmt = (
@@ -761,7 +707,6 @@ async def _find_meeting_any_status(
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
-
 
 @router.post(
     "/bots",
@@ -802,9 +747,7 @@ async def request_bot(
         if not result:
             new_meeting.status = MeetingStatus.FAILED.value
             await db.commit()
-            raise HTTPException(
-                status_code=500, detail="Failed to start agent container"
-            )
+            raise HTTPException(status_code=500, detail="Failed to start agent container")
 
         new_meeting.bot_container_id = result.get("name") or result.get("container_id")
         new_meeting.status = MeetingStatus.ACTIVE.value
@@ -817,32 +760,15 @@ async def request_bot(
         # Concurrency check
         user_limit = int(getattr(current_user, "max_concurrent_bots", 0) or 0)
         if user_limit > 0:
-            count_stmt = (
-                select(func.count())
-                .select_from(Meeting)
-                .where(
-                    and_(
-                        Meeting.user_id == current_user.id,
-                        Meeting.status.in_(
-                            [
-                                s.value
-                                for s in (
-                                    MeetingStatus.REQUESTED,
-                                    MeetingStatus.JOINING,
-                                    MeetingStatus.AWAITING_ADMISSION,
-                                    MeetingStatus.ACTIVE,
-                                )
-                            ]
-                        ),
-                    )
+            count_stmt = select(func.count()).select_from(Meeting).where(
+                and_(
+                    Meeting.user_id == current_user.id,
+                    Meeting.status.in_([s.value for s in (MeetingStatus.REQUESTED, MeetingStatus.JOINING, MeetingStatus.AWAITING_ADMISSION, MeetingStatus.ACTIVE)]),
                 )
             )
             active_count = int((await db.execute(count_stmt)).scalar() or 0)
             if active_count >= user_limit:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"Concurrent bot limit reached ({active_count}/{user_limit})",
-                )
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Concurrent bot limit reached ({active_count}/{user_limit})")
 
         session_token = secrets.token_urlsafe(24)
         new_meeting = Meeting(
@@ -859,14 +785,7 @@ async def request_bot(
 
         # Record initial status transition
         meeting_data = dict(new_meeting.data or {})
-        meeting_data["status_transition"] = [
-            {
-                "from": None,
-                "to": "active",
-                "timestamp": datetime.utcnow().isoformat(),
-                "source": "creation",
-            }
-        ]
+        meeting_data["status_transition"] = [{"from": None, "to": "active", "timestamp": datetime.utcnow().isoformat(), "source": "creation"}]
         new_meeting.data = meeting_data
         await db.commit()
         await db.refresh(new_meeting)
@@ -897,13 +816,7 @@ async def request_bot(
 
         result = await _spawn_via_runtime_api(
             profile="browser-session",
-            config={
-                "image": BOT_IMAGE_NAME,
-                "env": {
-                    "BOT_CONFIG": json.dumps(bot_config),
-                    "BOT_MODE": "browser_session",
-                },
-            },
+            config={"image": BOT_IMAGE_NAME, "env": {"BOT_CONFIG": json.dumps(bot_config), "BOT_MODE": "browser_session"}},
             user_id=current_user.id,
             callback_url=f"{MEETING_API_URL}/bots/internal/callback/exited",
             metadata={"meeting_id": new_meeting.id},
@@ -911,9 +824,7 @@ async def request_bot(
         if not result:
             new_meeting.status = MeetingStatus.FAILED.value
             await db.commit()
-            raise HTTPException(
-                status_code=500, detail="Failed to start browser session container"
-            )
+            raise HTTPException(status_code=500, detail="Failed to start browser session container")
 
         new_meeting.bot_container_id = result.get("name") or result.get("container_id")
         await db.commit()
@@ -936,20 +847,14 @@ async def request_bot(
                     except Exception:
                         pass
 
-            container_info = json.dumps(
-                {
-                    "container_name": container_name,
-                    "container_ip": container_ip,
-                    "meeting_id": new_meeting.id,
-                    "user_id": current_user.id,
-                }
-            )
-            await redis_client.set(
-                f"browser_session:{session_token}", container_info, ex=86400
-            )
-            await redis_client.set(
-                f"browser_session:{new_meeting.id}", container_info, ex=86400
-            )
+            container_info = json.dumps({
+                "container_name": container_name,
+                "container_ip": container_ip,
+                "meeting_id": new_meeting.id,
+                "user_id": current_user.id,
+            })
+            await redis_client.set(f"browser_session:{session_token}", container_info, ex=86400)
+            await redis_client.set(f"browser_session:{new_meeting.id}", container_info, ex=86400)
 
         return MeetingResponse.model_validate(new_meeting)
 
@@ -974,7 +879,6 @@ async def request_bot(
     # available for dashboards/analytics.
     if req.meeting_url and not req.passcode:
         import re as _re
-
         pw_match = _re.search(r"[?&](?:password|pwd)=([^&\s]+)", req.meeting_url)
         if pw_match:
             req.passcode = pw_match.group(1)
@@ -990,7 +894,6 @@ async def request_bot(
         # only when no numeric ID is present (e.g., truly opaque URLs).
         import re
         import hashlib
-
         if req.platform.value == "zoom":
             zoom_id_match = re.search(r"\b(\d{9,11})\b", req.meeting_url)
             if zoom_id_match:
@@ -1013,16 +916,10 @@ async def request_bot(
         constructed_url = req.meeting_url
     else:
         constructed_url = Platform.construct_meeting_url(
-            req.platform.value,
-            native_meeting_id,
-            req.passcode,
-            base_host=req.teams_base_host,
+            req.platform.value, native_meeting_id, req.passcode, base_host=req.teams_base_host,
         )
         if not constructed_url:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Cannot construct meeting URL",
-            )
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Cannot construct meeting URL")
 
     # Check for duplicate active meeting
     existing_stmt = (
@@ -1031,9 +928,7 @@ async def request_bot(
             Meeting.user_id == current_user.id,
             Meeting.platform == req.platform.value,
             Meeting.platform_specific_id == native_meeting_id,
-            Meeting.status.in_(
-                ["requested", "joining", "awaiting_admission", "active"]
-            ),
+            Meeting.status.in_(["requested", "joining", "awaiting_admission", "active"]),
         )
         .order_by(desc(Meeting.created_at))
         .limit(1)
@@ -1048,33 +943,16 @@ async def request_bot(
     # Concurrency limit (exclude browser_session from count — they are infrastructure, not bots)
     user_limit = int(getattr(current_user, "max_concurrent_bots", 0) or 0)
     if user_limit > 0:
-        count_stmt = (
-            select(func.count())
-            .select_from(Meeting)
-            .where(
-                and_(
-                    Meeting.user_id == current_user.id,
-                    Meeting.status.in_(
-                        [
-                            s.value
-                            for s in (
-                                MeetingStatus.REQUESTED,
-                                MeetingStatus.JOINING,
-                                MeetingStatus.AWAITING_ADMISSION,
-                                MeetingStatus.ACTIVE,
-                            )
-                        ]
-                    ),
-                    Meeting.platform != "browser_session",
-                )
+        count_stmt = select(func.count()).select_from(Meeting).where(
+            and_(
+                Meeting.user_id == current_user.id,
+                Meeting.status.in_([s.value for s in (MeetingStatus.REQUESTED, MeetingStatus.JOINING, MeetingStatus.AWAITING_ADMISSION, MeetingStatus.ACTIVE)]),
+                Meeting.platform != "browser_session",
             )
         )
         active_count = int((await db.execute(count_stmt)).scalar() or 0)
         if active_count >= user_limit:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"User has reached the maximum concurrent bot limit ({user_limit}).",
-            )
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"User has reached the maximum concurrent bot limit ({user_limit}).")
 
     # Create meeting record
     meeting_data: Dict[str, Any] = {}
@@ -1084,11 +962,9 @@ async def request_bot(
         meeting_data["meeting_url"] = req.meeting_url
     if req.teams_base_host:
         meeting_data["teams_base_host"] = req.teams_base_host
-    transcribe = (
-        True if req.transcribe_enabled is None else bool(req.transcribe_enabled)
-    )
+    transcribe = True if req.transcribe_enabled is None else bool(req.transcribe_enabled)
     meeting_data["transcribe_enabled"] = transcribe
-    # Durable opt-in boundary for the no-state recovery sweep.  Pre-feature
+    # Durable opt-in boundary for the no-state recovery sweep. Pre-feature
     # history has no marker and is never implicitly backfilled; every meeting
     # created by this code remains discoverable after any process downtime.
     meeting_data["deferred_transcription_recovery_enabled"] = True
@@ -1098,9 +974,7 @@ async def request_bot(
     elif req.recording_enabled is not None:
         meeting_data["recording_enabled"] = bool(req.recording_enabled)
     else:
-        meeting_data["recording_enabled"] = (
-            os.getenv("RECORDING_ENABLED", "true").lower() == "true"
-        )
+        meeting_data["recording_enabled"] = os.getenv("RECORDING_ENABLED", "true").lower() == "true"
 
     # Store webhook config in meeting.data (from gateway headers or user config)
     webhook_url = request.headers.get("X-User-Webhook-URL", "")
@@ -1112,9 +986,7 @@ async def request_bot(
         webhook_events_raw = request.headers.get("X-User-Webhook-Events", "")
         if webhook_events_raw:
             meeting_data["webhook_events"] = {
-                evt.strip(): True
-                for evt in webhook_events_raw.split(",")
-                if evt.strip()
+                evt.strip(): True for evt in webhook_events_raw.split(",") if evt.strip()
             }
 
     new_meeting = Meeting(
@@ -1131,26 +1003,13 @@ async def request_bot(
 
     # Publish initial status
     try:
-        await publish_meeting_status_change(
-            meeting_id,
-            "requested",
-            redis_client,
-            req.platform.value,
-            native_meeting_id,
-            current_user.id,
-        )
+        await publish_meeting_status_change(meeting_id, "requested", redis_client, req.platform.value, native_meeting_id, current_user.id)
     except Exception:
         pass
 
     # Mint meeting token
     try:
-        meeting_token = mint_meeting_token(
-            meeting_id,
-            current_user.id,
-            req.platform.value,
-            native_meeting_id,
-            ttl_seconds=7200,
-        )
+        meeting_token = mint_meeting_token(meeting_id, current_user.id, req.platform.value, native_meeting_id, ttl_seconds=7200)
     except Exception as e:
         logger.error(f"Failed to mint MeetingToken for meeting {meeting_id}: {e}")
         new_meeting.status = MeetingStatus.FAILED.value
@@ -1174,9 +1033,9 @@ async def request_bot(
 
     # System defaults for timeouts (ms)
     SYSTEM_DEFAULTS = {
-        "max_bot_time": 7200000,  # 2h
-        "max_wait_for_admission": 900000,  # 15 min
-        "max_time_left_alone": 900000,  # 15 min
+        "max_bot_time": 7200000,          # 2h
+        "max_wait_for_admission": 900000, # 15 min
+        "max_time_left_alone": 900000,    # 15 min
         "no_one_joined_timeout": 120000,  # 2 min
     }
 
@@ -1231,13 +1090,9 @@ async def request_bot(
             "everyoneLeftTimeout": resolved_max_time_left_alone,
         },
         "meetingApiCallbackUrl": f"{MEETING_API_URL}/bots/internal/callback/exited",
-        "recordingEnabled": user_recording_config.get(
-            "enabled", os.getenv("RECORDING_ENABLED", "true").lower() == "true"
-        ),
+        "recordingEnabled": user_recording_config.get("enabled", os.getenv("RECORDING_ENABLED", "true").lower() == "true"),
         "transcribeEnabled": transcribe,
-        "captureModes": user_recording_config.get(
-            "capture_modes", os.getenv("CAPTURE_MODES", "audio").split(",")
-        ),
+        "captureModes": user_recording_config.get("capture_modes", os.getenv("CAPTURE_MODES", "audio").split(",")),
         "recordingUploadUrl": f"{MEETING_API_URL}/internal/recordings/upload",
         "transcriptionServiceUrl": os.getenv("TRANSCRIPTION_SERVICE_URL"),
         "transcriptionServiceToken": os.getenv("TRANSCRIPTION_SERVICE_TOKEN"),
@@ -1337,14 +1192,7 @@ async def request_bot(
     if not result:
         new_meeting.status = MeetingStatus.FAILED.value
         await db.commit()
-        await publish_meeting_status_change(
-            meeting_id,
-            MeetingStatus.FAILED.value,
-            redis_client,
-            req.platform.value,
-            native_meeting_id,
-            current_user.id,
-        )
+        await publish_meeting_status_change(meeting_id, MeetingStatus.FAILED.value, redis_client, req.platform.value, native_meeting_id, current_user.id)
         raise HTTPException(status_code=500, detail="Failed to start bot container")
 
     # Record session start
@@ -1376,13 +1224,7 @@ async def request_bot(
     if redis_client:
         await redis_client.set(
             f"browser_session:{meeting_id}",
-            json.dumps(
-                {
-                    "container_name": container_name,
-                    "meeting_id": meeting_id,
-                    "user_id": current_user.id,
-                }
-            ),
+            json.dumps({"container_name": container_name, "meeting_id": meeting_id, "user_id": current_user.id}),
             ex=86400,
         )
 
@@ -1456,7 +1298,7 @@ async def save_browser_session(token: str):
             if data == "save_storage:done":
                 return {"message": "Storage saved successfully"}
             if isinstance(data, str) and data.startswith("save_storage:error:"):
-                error_msg = data[len("save_storage:error:") :]
+                error_msg = data[len("save_storage:error:"):]
                 raise HTTPException(status_code=500, detail=f"Save failed: {error_msg}")
         raise HTTPException(status_code=504, detail="Save timed out")
     finally:
@@ -1513,9 +1355,7 @@ async def list_user_bots(
     offset: int = 0,
     search: Optional[str] = None,
     status: Optional[str] = None,
-    include: Optional[
-        str
-    ] = None,  # v0.10.5 Pack L — opt-in full-data backward-compat (?include=data)
+    include: Optional[str] = None,  # v0.10.5 Pack L — opt-in full-data backward-compat (?include=data)
     platform: Optional[str] = None,
 ):
     """Returns recent meetings (all statuses) from the database."""
@@ -1636,9 +1476,7 @@ async def get_user_bots_status(
         running_bots = await _get_running_bots_from_runtime(current_user.id)
         return BotStatusResponse(running_bots=running_bots)
     except Exception as e:
-        logger.error(
-            f"Error fetching bot status for user {current_user.id}: {e}", exc_info=True
-        )
+        logger.error(f"Error fetching bot status for user {current_user.id}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to retrieve bot status")
 
 
@@ -1672,28 +1510,17 @@ async def update_bot_config(
     if not active_meeting:
         existing_stmt = (
             select(Meeting.status)
-            .where(
-                Meeting.user_id == current_user.id,
-                Meeting.platform == platform.value,
-                Meeting.platform_specific_id == native_meeting_id,
-            )
+            .where(Meeting.user_id == current_user.id, Meeting.platform == platform.value, Meeting.platform_specific_id == native_meeting_id)
             .order_by(Meeting.created_at.desc())
             .limit(1)
         )
         existing_status = (await db.execute(existing_stmt)).scalars().first()
         if existing_status:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Meeting found but not active (status: '{existing_status}')",
-            )
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="No active meeting found"
-        )
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Meeting found but not active (status: '{existing_status}')")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No active meeting found")
 
     if not redis_client:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Redis unavailable"
-        )
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Redis unavailable")
 
     command = {
         "action": "reconfigure",
@@ -1726,25 +1553,15 @@ async def stop_bot(
 
     stmt = (
         select(Meeting)
-        .where(
-            Meeting.user_id == current_user.id,
-            Meeting.platform == platform_value,
-            Meeting.platform_specific_id == native_meeting_id,
-        )
+        .where(Meeting.user_id == current_user.id, Meeting.platform == platform_value, Meeting.platform_specific_id == native_meeting_id)
         .order_by(desc(Meeting.created_at))
     )
     all_meetings = (await db.execute(stmt)).scalars().all()
 
     if not all_meetings:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="No meeting found to stop."
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No meeting found to stop.")
 
-    non_terminal = [
-        m
-        for m in all_meetings
-        if m.status not in [MeetingStatus.COMPLETED.value, MeetingStatus.FAILED.value]
-    ]
+    non_terminal = [m for m in all_meetings if m.status not in [MeetingStatus.COMPLETED.value, MeetingStatus.FAILED.value]]
     if not non_terminal:
         return {"message": f"Meeting already {all_meetings[0].status}."}
 
@@ -1762,16 +1579,11 @@ async def stop_bot(
                 if resp.status_code == 200:
                     for c in resp.json():
                         meta = c.get("metadata") or {}
-                        if (
-                            meta.get("meeting_id") == meeting.id
-                            and c.get("status") == "running"
-                        ):
+                        if meta.get("meeting_id") == meeting.id and c.get("status") == "running":
                             container_name = c.get("name")
                             break
             except Exception as e:
-                logger.warning(
-                    f"Runtime API lookup failed for meeting {meeting.id}: {e}"
-                )
+                logger.warning(f"Runtime API lookup failed for meeting {meeting.id}: {e}")
 
         # v0.10.5 — Validate the resolved container_name actually exists at
         # runtime-api before treating it as live. Symptom (lite meeting 30,
@@ -1794,8 +1606,7 @@ async def stop_bot(
                     timeout=5.0,
                 )
                 if cresp.status_code == 404 or (
-                    cresp.status_code == 200
-                    and (cresp.json() or {}).get("status") != "running"
+                    cresp.status_code == 200 and (cresp.json() or {}).get("status") != "running"
                 ):
                     logger.info(
                         f"DELETE meeting {meeting.id}: bot_container_id={container_name!r} "
@@ -1821,90 +1632,49 @@ async def stop_bot(
             # #255 silent class. Fix: route through _classify_stopped_exit
             # so every DELETE path produces the same data-driven verdict.
             from .callbacks import _classify_stopped_exit
-
             target_status, classified_reason = await _classify_stopped_exit(
                 meeting, db, MeetingCompletionReason.STOPPED
             )
             old_status = meeting.status
-            success = await update_meeting_status(
-                meeting, target_status, db, completion_reason=classified_reason
-            )
+            success = await update_meeting_status(meeting, target_status, db, completion_reason=classified_reason)
             if success:
-                await publish_meeting_status_change(
-                    meeting.id,
-                    target_status.value,
-                    redis_client,
-                    platform_value,
-                    native_meeting_id,
-                    meeting.user_id,
-                )
+                await publish_meeting_status_change(meeting.id, target_status.value, redis_client, platform_value, native_meeting_id, meeting.user_id)
                 await schedule_status_webhook_task(
-                    meeting=meeting,
-                    background_tasks=background_tasks,
-                    old_status=old_status,
-                    new_status=target_status.value,
-                    reason="User requested stop (no container)",
-                    transition_source="user_stop",
+                    meeting=meeting, background_tasks=background_tasks,
+                    old_status=old_status, new_status=target_status.value,
+                    reason="User requested stop (no container)", transition_source="user_stop",
                 )
             background_tasks.add_task(run_all_tasks, meeting.id)
             continue
 
         # Fast-path for very recent pre-active meetings
         try:
-            seconds_since_created = (
-                (datetime.utcnow() - meeting.created_at).total_seconds()
-                if meeting.created_at
-                else None
-            )
+            seconds_since_created = (datetime.utcnow() - meeting.created_at).total_seconds() if meeting.created_at else None
         except Exception:
             seconds_since_created = None
 
-        if (
-            meeting.status
-            in [
-                MeetingStatus.REQUESTED.value,
-                MeetingStatus.JOINING.value,
-                MeetingStatus.AWAITING_ADMISSION.value,
-            ]
-            and seconds_since_created is not None
-            and seconds_since_created < 5
-        ):
+        if meeting.status in [MeetingStatus.REQUESTED.value, MeetingStatus.JOINING.value, MeetingStatus.AWAITING_ADMISSION.value] and seconds_since_created is not None and seconds_since_created < 5:
             if meeting.data is None:
                 meeting.data = {}
             meeting.data["stop_requested"] = True
             await db.commit()
-            background_tasks.add_task(
-                _delayed_container_stop, container_name, meeting.id, 0
-            )
+            background_tasks.add_task(_delayed_container_stop, container_name, meeting.id, 0)
             # v0.10.5 Pack X — same Pack J routing as the no-container
             # branch above. Fast-path (pre-active, <5s old) will
             # naturally classify as STOPPED_BEFORE_ADMISSION via Pack J
             # because reached_active is False — semantically correct.
             from .callbacks import _classify_stopped_exit
-
             target_status, classified_reason = await _classify_stopped_exit(
                 meeting, db, MeetingCompletionReason.STOPPED
             )
             old_status = meeting.status
-            success = await update_meeting_status(
-                meeting, target_status, db, completion_reason=classified_reason
-            )
+            success = await update_meeting_status(meeting, target_status, db, completion_reason=classified_reason)
             if success:
-                await publish_meeting_status_change(
-                    meeting.id,
-                    target_status.value,
-                    redis_client,
-                    platform_value,
-                    native_meeting_id,
-                    meeting.user_id,
-                )
+                await publish_meeting_status_change(meeting.id, target_status.value, redis_client, platform_value, native_meeting_id, meeting.user_id)
                 await schedule_status_webhook_task(
-                    meeting=meeting,
-                    background_tasks=background_tasks,
-                    old_status=old_status,
-                    new_status=target_status.value,
-                    reason="User requested stop (fast-path)",
-                    transition_source="user_stop",
+                    meeting=meeting, background_tasks=background_tasks,
+                    old_status=old_status, new_status=target_status.value,
+                    reason="User requested stop (fast-path)", transition_source="user_stop",
                 )
             background_tasks.add_task(run_all_tasks, meeting.id)
             continue
@@ -1913,20 +1683,13 @@ async def stop_bot(
         if redis_client:
             try:
                 command_channel = f"bot_commands:meeting:{meeting.id}"
-                await redis_client.publish(
-                    command_channel,
-                    json.dumps({"action": "leave", "meeting_id": meeting.id}),
-                )
+                await redis_client.publish(command_channel, json.dumps({"action": "leave", "meeting_id": meeting.id}))
             except Exception as e:
                 logger.error(f"Failed to publish leave command: {e}")
 
         # Schedule delayed stop
-        stop_delay = (
-            0 if platform_value == "browser_session" else BOT_STOP_DELAY_SECONDS
-        )
-        background_tasks.add_task(
-            _delayed_container_stop, container_name, meeting.id, stop_delay
-        )
+        stop_delay = 0 if platform_value == "browser_session" else BOT_STOP_DELAY_SECONDS
+        background_tasks.add_task(_delayed_container_stop, container_name, meeting.id, stop_delay)
 
         # Set stop_requested flag so late bot status_change callbacks (e.g.
         # `joining` arriving after user DELETE) are returned as "ignored"
@@ -1942,24 +1705,12 @@ async def stop_bot(
 
         # Update to STOPPING
         old_status = meeting.status
-        await update_meeting_status(
-            meeting, MeetingStatus.STOPPING, db, transition_reason="User requested stop"
-        )
-        await publish_meeting_status_change(
-            meeting.id,
-            "stopping",
-            redis_client,
-            platform_value,
-            native_meeting_id,
-            meeting.user_id,
-        )
+        await update_meeting_status(meeting, MeetingStatus.STOPPING, db, transition_reason="User requested stop")
+        await publish_meeting_status_change(meeting.id, "stopping", redis_client, platform_value, native_meeting_id, meeting.user_id)
         await schedule_status_webhook_task(
-            meeting=meeting,
-            background_tasks=background_tasks,
-            old_status=old_status,
-            new_status="stopping",
-            reason="User requested stop",
-            transition_source="user_stop",
+            meeting=meeting, background_tasks=background_tasks,
+            old_status=old_status, new_status="stopping",
+            reason="User requested stop", transition_source="user_stop",
         )
 
     return {"message": "Stop request accepted and is being processed."}
@@ -2002,28 +1753,19 @@ async def scheduler_timeout_stop(
         # No container — just complete the meeting
         old_status = meeting.status
         success = await update_meeting_status(
-            meeting,
-            MeetingStatus.COMPLETED,
-            db,
+            meeting, MeetingStatus.COMPLETED, db,
             completion_reason=MeetingCompletionReason.MAX_BOT_TIME_EXCEEDED,
             transition_reason="scheduler_timeout",
         )
         if success:
             await publish_meeting_status_change(
-                meeting.id,
-                MeetingStatus.COMPLETED.value,
-                redis_client,
-                platform_value,
-                native_meeting_id,
-                meeting.user_id,
+                meeting.id, MeetingStatus.COMPLETED.value, redis_client,
+                platform_value, native_meeting_id, meeting.user_id,
             )
             await schedule_status_webhook_task(
-                meeting=meeting,
-                background_tasks=background_tasks,
-                old_status=old_status,
-                new_status=MeetingStatus.COMPLETED.value,
-                reason="max_bot_time_exceeded (no container)",
-                transition_source="scheduler_timeout",
+                meeting=meeting, background_tasks=background_tasks,
+                old_status=old_status, new_status=MeetingStatus.COMPLETED.value,
+                reason="max_bot_time_exceeded (no container)", transition_source="scheduler_timeout",
             )
             background_tasks.add_task(run_all_tasks, meeting.id)
         return {"message": "Bot timed out (no container)"}
@@ -2032,63 +1774,40 @@ async def scheduler_timeout_stop(
     if redis_client:
         try:
             command_channel = f"bot_commands:meeting:{meeting.id}"
-            await redis_client.publish(
-                command_channel,
-                json.dumps(
-                    {
-                        "action": "leave",
-                        "meeting_id": meeting.id,
-                        "reason": "max_bot_time_exceeded",
-                    }
-                ),
-            )
+            await redis_client.publish(command_channel, json.dumps({"action": "leave", "meeting_id": meeting.id, "reason": "max_bot_time_exceeded"}))
         except Exception as e:
             logger.error(f"Failed to publish leave command for timeout: {e}")
 
     # Store pending completion reason so the delayed stop finalizer uses it
     current_data = dict(meeting.data or {})
-    current_data["pending_completion_reason"] = (
-        MeetingCompletionReason.MAX_BOT_TIME_EXCEEDED.value
-    )
+    current_data["pending_completion_reason"] = MeetingCompletionReason.MAX_BOT_TIME_EXCEEDED.value
     meeting.data = current_data
     await db.commit()
 
     # Schedule delayed container stop
-    background_tasks.add_task(
-        _delayed_container_stop, container_name, meeting.id, BOT_STOP_DELAY_SECONDS
-    )
+    background_tasks.add_task(_delayed_container_stop, container_name, meeting.id, BOT_STOP_DELAY_SECONDS)
 
     # Transition to STOPPING, then the delayed stop finalizer will complete it
     old_status = meeting.status
     await update_meeting_status(
-        meeting,
-        MeetingStatus.STOPPING,
-        db,
+        meeting, MeetingStatus.STOPPING, db,
         transition_reason="scheduler_timeout_max_bot_time",
         transition_metadata={"timeout_trigger": "scheduler"},
     )
     await publish_meeting_status_change(
-        meeting.id,
-        "stopping",
-        redis_client,
-        platform_value,
-        native_meeting_id,
-        meeting.user_id,
+        meeting.id, "stopping", redis_client,
+        platform_value, native_meeting_id, meeting.user_id,
     )
     await schedule_status_webhook_task(
-        meeting=meeting,
-        background_tasks=background_tasks,
-        old_status=old_status,
-        new_status="stopping",
-        reason="max_bot_time_exceeded",
-        transition_source="scheduler_timeout",
+        meeting=meeting, background_tasks=background_tasks,
+        old_status=old_status, new_status="stopping",
+        reason="max_bot_time_exceeded", transition_source="scheduler_timeout",
     )
 
     return {"message": "Bot timeout triggered, stopping."}
 
 
 # --- Recording Config ---
-
 
 class RecordingConfigRequest(BaseModel):
     enabled: Optional[bool] = None
@@ -2106,12 +1825,7 @@ async def get_recording_config(
 ):
     _, current_user = auth_data
     from admin_models.models import User
-
-    user = (
-        (await db.execute(select(User).where(User.id == current_user.id)))
-        .scalars()
-        .first()
-    )
+    user = (await db.execute(select(User).where(User.id == current_user.id))).scalars().first()
     if not user:
         return {
             "enabled": os.getenv("RECORDING_ENABLED", "true").lower() == "true",
@@ -2120,12 +1834,8 @@ async def get_recording_config(
     data = user.data or {}
     rc = data.get("recording_config", {})
     return {
-        "enabled": rc.get(
-            "enabled", os.getenv("RECORDING_ENABLED", "true").lower() == "true"
-        ),
-        "capture_modes": rc.get(
-            "capture_modes", os.getenv("CAPTURE_MODES", "audio").split(",")
-        ),
+        "enabled": rc.get("enabled", os.getenv("RECORDING_ENABLED", "true").lower() == "true"),
+        "capture_modes": rc.get("capture_modes", os.getenv("CAPTURE_MODES", "audio").split(",")),
     }
 
 
@@ -2141,12 +1851,7 @@ async def update_recording_config(
 ):
     _, current_user = auth_data
     from admin_models.models import User
-
-    user = (
-        (await db.execute(select(User).where(User.id == current_user.id)))
-        .scalars()
-        .first()
-    )
+    user = (await db.execute(select(User).where(User.id == current_user.id))).scalars().first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     data = dict(user.data or {})
@@ -2164,11 +1869,8 @@ async def update_recording_config(
 
 # --- Deferred Transcription ---
 
-
 class TranscribeRequest(BaseModel):
-    language: Optional[str] = Field(
-        None, description="Language code (e.g., 'en'). If omitted, auto-detect."
-    )
+    language: Optional[str] = Field(None, description="Language code (e.g., 'en'). If omitted, auto-detect.")
 
 
 class TranscribeResponse(BaseModel):

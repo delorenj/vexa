@@ -139,9 +139,7 @@ def _restart_on_crash(task: asyncio.Task):
     exc = task.exception()
     if exc is None:
         # Task returned cleanly — collector loops shouldn't return; warn but don't restart.
-        logger.warning(
-            f"Collector task {task.get_name()} returned cleanly; not restarting"
-        )
+        logger.warning(f"Collector task {task.get_name()} returned cleanly; not restarting")
         return
     name = task.get_name()
     logger.error(
@@ -234,15 +232,11 @@ async def readyz():
     """
     if not _startup_complete:
         from fastapi import HTTPException
-
         raise HTTPException(
             status_code=503,
             detail="startup not complete: Redis not yet connected and/or consumer tasks not yet alive",
         )
-    return {
-        "status": "ready",
-        "consumers_alive": len([t for t in _collector_tasks if not t.done()]),
-    }
+    return {"status": "ready", "consumers_alive": len([t for t in _collector_tasks if not t.done()])}
 
 
 @app.get("/health/collector")
@@ -436,7 +430,6 @@ async def startup():
     # Idle-loop equivalent for meeting-api: periodic scans that catch
     # state-machine rows that escape the canonical durable mechanisms.
     from .sweeps import start_sweeps
-
     asyncio.create_task(start_sweeps(async_session_local))
     logger.info("Meeting-api sweeps loop started (Pack E.3.2 stale-stopping)")
 
@@ -447,17 +440,12 @@ async def startup():
             await redis_client.xgroup_create(
                 name=REDIS_STREAM_NAME,
                 groupname=REDIS_CONSUMER_GROUP,
-                id="0",
-                mkstream=True,
+                id='0', mkstream=True,
             )
-            logger.info(
-                f"Consumer group '{REDIS_CONSUMER_GROUP}' ensured for stream '{REDIS_STREAM_NAME}'."
-            )
+            logger.info(f"Consumer group '{REDIS_CONSUMER_GROUP}' ensured for stream '{REDIS_STREAM_NAME}'.")
         except redis.exceptions.ResponseError as e:
             if "BUSYGROUP" in str(e):
-                logger.info(
-                    f"Consumer group '{REDIS_CONSUMER_GROUP}' already exists for stream '{REDIS_STREAM_NAME}'."
-                )
+                logger.info(f"Consumer group '{REDIS_CONSUMER_GROUP}' already exists for stream '{REDIS_STREAM_NAME}'.")
             else:
                 logger.error(f"Failed to create consumer group: {e}", exc_info=True)
 
@@ -466,22 +454,14 @@ async def startup():
             await redis_client.xgroup_create(
                 name=REDIS_SPEAKER_EVENTS_STREAM_NAME,
                 groupname=REDIS_SPEAKER_EVENTS_CONSUMER_GROUP,
-                id="0",
-                mkstream=True,
+                id='0', mkstream=True,
             )
-            logger.info(
-                f"Consumer group '{REDIS_SPEAKER_EVENTS_CONSUMER_GROUP}' ensured for stream '{REDIS_SPEAKER_EVENTS_STREAM_NAME}'."
-            )
+            logger.info(f"Consumer group '{REDIS_SPEAKER_EVENTS_CONSUMER_GROUP}' ensured for stream '{REDIS_SPEAKER_EVENTS_STREAM_NAME}'.")
         except redis.exceptions.ResponseError as e:
             if "BUSYGROUP" in str(e):
-                logger.info(
-                    f"Consumer group '{REDIS_SPEAKER_EVENTS_CONSUMER_GROUP}' already exists for stream '{REDIS_SPEAKER_EVENTS_STREAM_NAME}'."
-                )
+                logger.info(f"Consumer group '{REDIS_SPEAKER_EVENTS_CONSUMER_GROUP}' already exists for stream '{REDIS_SPEAKER_EVENTS_STREAM_NAME}'.")
             else:
-                logger.error(
-                    f"Failed to create speaker events consumer group: {e}",
-                    exc_info=True,
-                )
+                logger.error(f"Failed to create speaker events consumer group: {e}", exc_info=True)
 
         # Start collector background tasks — v0.10.5 Pack C.2 supervised
         # (auto-restart on crash via _restart_on_crash done-callback).
@@ -489,17 +469,13 @@ async def startup():
             "collector-db-writer",
             lambda: process_redis_to_postgres(redis_client),
         )
-        logger.info(
-            f"Redis-to-PostgreSQL task started (Interval: {BACKGROUND_TASK_INTERVAL}s, Threshold: {IMMUTABILITY_THRESHOLD}s)"
-        )
+        logger.info(f"Redis-to-PostgreSQL task started (Interval: {BACKGROUND_TASK_INTERVAL}s, Threshold: {IMMUTABILITY_THRESHOLD}s)")
 
         _spawn_supervised_task(
             "collector-main",
             lambda: consume_redis_stream(redis_client),
         )
-        logger.info(
-            f"Redis Stream consumer task started (Stream: {REDIS_STREAM_NAME}, Group: {REDIS_CONSUMER_GROUP}, Consumer: {CONSUMER_NAME})"
-        )
+        logger.info(f"Redis Stream consumer task started (Stream: {REDIS_STREAM_NAME}, Group: {REDIS_CONSUMER_GROUP}, Consumer: {CONSUMER_NAME})")
 
         _spawn_supervised_task(
             "collector-pending-reclaimer",
@@ -515,13 +491,10 @@ async def startup():
             "collector-speaker-events",
             lambda: consume_speaker_events_stream(redis_client),
         )
-        logger.info(
-            f"Speaker Events consumer task started (Stream: {REDIS_SPEAKER_EVENTS_STREAM_NAME})"
-        )
+        logger.info(f"Speaker Events consumer task started (Stream: {REDIS_SPEAKER_EVENTS_STREAM_NAME})")
 
     # Shared httpx client for connection pooling to Runtime API
     from .config import RUNTIME_API_TOKEN
-
     headers = {"X-API-Key": RUNTIME_API_TOKEN} if RUNTIME_API_TOKEN else {}
     app.state.httpx_client = httpx.AsyncClient(timeout=30.0, headers=headers)
 
@@ -543,7 +516,6 @@ async def shutdown():
     await stop_recording_spool_replay()
     await stop_retry_worker()
     from .sweeps import stop_sweeps
-
     await stop_sweeps()
 
     # Cancel collector background tasks
@@ -553,12 +525,9 @@ async def shutdown():
             try:
                 await task
             except asyncio.CancelledError:
-                logger.info(f"Collector task {i + 1} cancelled.")
+                logger.info(f"Collector task {i+1} cancelled.")
             except Exception as e:
-                logger.error(
-                    f"Error during collector task {i + 1} cancellation: {e}",
-                    exc_info=True,
-                )
+                logger.error(f"Error during collector task {i+1} cancellation: {e}", exc_info=True)
     _collector_tasks.clear()
 
     if hasattr(app.state, "httpx_client") and app.state.httpx_client:
