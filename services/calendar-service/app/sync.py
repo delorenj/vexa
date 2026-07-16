@@ -3,7 +3,6 @@
 import os
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Optional
 
 import httpx
 from sqlalchemy import select, update
@@ -161,14 +160,21 @@ async def schedule_upcoming_bots(db: AsyncSession) -> int:
             continue
 
         try:
+            bot_request = {
+                "platform": event.platform,
+                "bot_name": f"Vexa - {event.title or 'Calendar'}",
+            }
+            if event.platform == "teams":
+                bot_request["meeting_url"] = event.meeting_url
+            else:
+                bot_request["native_meeting_id"] = _extract_native_id(
+                    event.meeting_url, event.platform
+                )
+
             async with httpx.AsyncClient() as client:
                 resp = await client.post(
                     f"{MEETING_API_URL}/bots",
-                    json={
-                        "platform": event.platform,
-                        "native_meeting_id": _extract_native_id(event.meeting_url, event.platform),
-                        "bot_name": f"Vexa - {event.title or 'Calendar'}",
-                    },
+                    json=bot_request,
                     headers={
                         "X-User-ID": str(event.user_id),
                         "X-User-Limits": str(DEFAULT_MAX_CONCURRENT_BOTS),
@@ -214,5 +220,5 @@ def _extract_native_id(url: str, platform: str) -> str:
         match = re.search(r"/j/(\d+)", url)
         return match.group(1) if match else url
     if platform == "teams":
-        return url
+        raise ValueError("Teams requests must use meeting_url")
     return url
