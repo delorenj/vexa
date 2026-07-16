@@ -4,6 +4,7 @@ Recording management — /recordings/* and /internal/recordings/upload endpoints
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
 from sqlalchemy import and_, desc, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -65,6 +67,24 @@ def get_recording_spool() -> RecordingSpool:
 
 def _new_recording_numeric_id() -> int:
     return int(uuid_lib.uuid4().int % 900000000000 + 100000000000)
+
+
+def _recording_numeric_id_for_session(
+    meeting_id: int,
+    user_id: int,
+    session_uid: str,
+) -> int:
+    """Return a stable JSONB recording ID before the first metadata commit.
+
+    During an object-store outage no chunk can materialize the recording in
+    ``meeting.data``. A random ID per request would therefore scatter one
+    session's chunks across unrelated prefixes and make master assembly miss
+    all but the first prefix. The namespaced digest keeps every pre-metadata
+    chunk on the same prefix while retaining the existing 12-digit ID shape.
+    """
+    identity = f"vexa-recording-v1\0{user_id}\0{meeting_id}\0{session_uid}"
+    digest = hashlib.sha256(identity.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % 900000000000 + 100000000000
 
 
 def _to_bool(value, default: bool = False) -> bool:
@@ -593,7 +613,7 @@ async def _accept_spooled_chunk(
     chunk: RecordingChunk,
     payload: bytes,
     failure: Exception,
-) -> dict[str, Any]:
+) -> Response:
     logger.warning(
         "[recording-spool] preserving meeting_id=%s session_uid=%s "
         "media_type=%s chunk_seq=%s after %s",
@@ -637,7 +657,7 @@ async def _accept_spooled_chunk(
         entry.chunk.storage_path,
         entry.chunk.file_size_bytes,
     )
-    return _spooled_result(entry.chunk)
+    return JSONResponse(status_code=202, content=_spooled_result(entry.chunk))
 
 
 async def replay_recording_spool_once(
@@ -783,10 +803,13 @@ async def internal_upload_recording(
     meeting_session = (await db.execute(session_stmt)).scalars().first()
     if not meeting_session:
         if not is_final:
-            return {
-                "status": "pending",
-                "detail": f"Meeting session not ready yet: {session_uid}",
-            }
+            # Never acknowledge bytes that were neither stored nor spooled.
+            # The bot retries non-2xx responses; 425 names the session-creation
+            # race without falsely claiming durable acceptance.
+            raise HTTPException(
+                status_code=425,
+                detail=f"Meeting session not ready yet: {session_uid}",
+            )
         raise HTTPException(
             status_code=404,
             detail=f"Meeting session not found: {session_uid}",
@@ -812,7 +835,11 @@ async def internal_upload_recording(
             ):
                 recording_id = _safe_int(recording_data.get("id"), 0) or None
                 break
-        recording_id = recording_id or _new_recording_numeric_id()
+        recording_id = recording_id or _recording_numeric_id_for_session(
+            meeting.id,
+            meeting.user_id,
+            session_uid,
+        )
     else:
         recording = (
             await db.execute(

@@ -83,9 +83,26 @@ class RecordingChunk:
 
     @staticmethod
     def _receipt_fields(values: dict[str, Any]) -> dict[str, Any]:
-        # Keep the key stable across a rolled-back auto-increment ID or a
-        # regenerated storage path. The first atomically persisted entry is
-        # canonical; an identical client retry converges on it.
+        # The receipt identifies the caller's logical chunk slot, not its
+        # bytes. This makes a same-sequence/different-payload retry collide in
+        # the spool before it can create an alternate object. Rolled-back
+        # recording IDs and regenerated storage paths are intentionally not
+        # part of the identity.
+        return {
+            key: values[key]
+            for key in (
+                "schema_version",
+                "meeting_id",
+                "user_id",
+                "session_uid",
+                "media_type",
+                "chunk_seq",
+            )
+        }
+
+    @staticmethod
+    def _content_fields(values: dict[str, Any]) -> dict[str, Any]:
+        """Fields that must be identical when one logical receipt retries."""
         return {
             key: values[key]
             for key in (
@@ -95,10 +112,16 @@ class RecordingChunk:
                 "session_uid",
                 "media_type",
                 "media_format",
+                "duration_seconds",
+                "sample_rate",
                 "is_final",
                 "chunk_seq",
+                "storage_backend",
+                "content_type",
                 "file_size_bytes",
                 "payload_sha256",
+                "metadata_mode",
+                "request_metadata",
             )
         }
 
@@ -383,11 +406,12 @@ class RecordingSpool:
                 if not target.exists():
                     raise
                 existing = self.load(target)
-                if (
-                    existing.chunk.receipt_id != chunk.receipt_id
-                    or existing.chunk.payload_sha256 != chunk.payload_sha256
-                ):
-                    raise CorruptSpoolEntry("receipt collision with different payload")
+                if existing.chunk.receipt_id != chunk.receipt_id or _canonical_json(
+                    RecordingChunk._content_fields(asdict(existing.chunk))
+                ) != _canonical_json(RecordingChunk._content_fields(asdict(chunk))):
+                    raise CorruptSpoolEntry(
+                        "logical recording chunk retried with different content"
+                    )
                 shutil.rmtree(temp)
                 self._fsync_dir(self.tmp_dir)
                 return existing

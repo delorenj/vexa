@@ -7,10 +7,15 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 
 from meeting_api import recordings as recordings_module
 from meeting_api.models import MediaFile, Recording
-from meeting_api.recording_spool import RecordingChunk, RecordingSpool
+from meeting_api.recording_spool import (
+    CorruptSpoolEntry,
+    RecordingChunk,
+    RecordingSpool,
+)
 from meeting_api.storage import LocalStorageClient
 
 from .conftest import (
@@ -172,8 +177,10 @@ async def test_minio_outage_is_accepted_after_atomic_spool_commit(tmp_path: Path
     ):
         result = await recordings_module.internal_upload_recording(db=db, **upload)
 
-    assert result["status"] == "spooled"
-    assert result["spool_id"]
+    assert result.status_code == 202
+    result_body = json.loads(result.body)
+    assert result_body["status"] == "spooled"
+    assert result_body["spool_id"]
     entry = _only_pending_entry(spool)
     assert entry.payload_path.read_bytes() == b"x" * 1024
     assert entry.chunk.meeting_id == TEST_MEETING_ID
@@ -184,6 +191,74 @@ async def test_minio_outage_is_accepted_after_atomic_spool_commit(tmp_path: Path
     assert list(spool.tmp_dir.iterdir()) == []
     db.rollback.assert_awaited_once()
     assert db.commit.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_outage_chunks_share_stable_recording_prefix_and_return_202(
+    tmp_path: Path,
+):
+    meeting = make_meeting(data={})
+    db = _StatefulMockDB(session=make_session(), meeting=meeting)
+    spool = RecordingSpool(tmp_path / "spool", retry_base_seconds=0)
+
+    with (
+        patch.object(
+            recordings_module, "get_storage_client", return_value=_UnavailableStorage()
+        ),
+        patch.object(recordings_module, "get_recording_spool", return_value=spool),
+        patch.object(
+            recordings_module,
+            "get_recording_metadata_mode",
+            return_value="meeting_data",
+        ),
+    ):
+        responses = []
+        for sequence in (0, 1):
+            upload = _make_upload_call("audio", "webm")
+            upload["is_final"] = False
+            upload["chunk_seq"] = sequence
+            responses.append(
+                await recordings_module.internal_upload_recording(db=db, **upload)
+            )
+
+    assert [response.status_code for response in responses] == [202, 202]
+    entries = [spool.load(path) for path in sorted(spool.pending_dir.iterdir())]
+    assert len(entries) == 2
+    assert len({entry.chunk.recording_id for entry in entries}) == 1
+    prefixes = {entry.chunk.storage_path.rsplit("/audio/", 1)[0] for entry in entries}
+    assert len(prefixes) == 1
+
+
+def test_logical_chunk_conflict_preserves_first_and_conflicting_bytes(
+    tmp_path: Path,
+):
+    spool = RecordingSpool(tmp_path / "spool")
+    original = _chunk(b"original")
+    conflicting = _chunk(b"conflict")
+
+    assert original.receipt_id == conflicting.receipt_id
+    spool.persist(original, b"original")
+    with pytest.raises(CorruptSpoolEntry, match="different content"):
+        spool.persist(conflicting, b"conflict")
+
+    assert _only_pending_entry(spool).payload_path.read_bytes() == b"original"
+    assert [path.read_bytes() for path in spool.tmp_dir.rglob("payload.bin")] == [
+        b"conflict"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_missing_session_chunk_is_retryable_not_acknowledged():
+    db = MagicMock()
+    db.execute = AsyncMock(return_value=MockResult([]))
+    upload = _make_upload_call("audio", "webm")
+    upload["is_final"] = False
+
+    with pytest.raises(HTTPException) as raised:
+        await recordings_module.internal_upload_recording(db=db, **upload)
+
+    assert raised.value.status_code == 425
+    assert "not ready" in raised.value.detail
 
 
 @pytest.mark.asyncio
