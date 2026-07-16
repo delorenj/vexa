@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
 import uuid
@@ -541,6 +542,59 @@ class RecordingSpool:
         if not path.exists():
             return 0
         return sum(1 for _ in path.iterdir())
+
+    def has_pending_for_meeting(self, meeting_id: int) -> bool:
+        """Return whether unresolved bytes for ``meeting_id`` still exist.
+
+        The recovery worker must not build/transcribe a master while a chunk is
+        pending, interrupted, failed, or quarantined.  This is intentionally
+        read-only: every source remains preserved for replay or operator
+        recovery.  A best-effort text fallback recognizes a meeting id in
+        damaged metadata so corruption cannot make an incomplete recording
+        appear ready.
+        """
+        expected_id = int(meeting_id)
+        for directory in (
+            self.pending_dir,
+            self.tmp_dir,
+            self.failed_dir,
+            self.quarantine_dir,
+        ):
+            if not directory.exists():
+                continue
+            for metadata_path in directory.rglob("metadata.json"):
+                if not metadata_path.is_file():
+                    continue
+                try:
+                    raw_text = metadata_path.read_text("utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+
+                try:
+                    raw = json.loads(raw_text)
+                    raw_meeting_id = (
+                        raw.get("meeting_id") if isinstance(raw, dict) else None
+                    )
+                    if (
+                        isinstance(raw_meeting_id, (int, str))
+                        and not isinstance(raw_meeting_id, bool)
+                        and int(raw_meeting_id) == expected_id
+                    ):
+                        return True
+                except (
+                    TypeError,
+                    ValueError,
+                    json.JSONDecodeError,
+                ):
+                    pass
+
+                # Metadata can be truncated after the immutable meeting id was
+                # written.  Match only the JSON field syntax and an integer;
+                # never infer an id from a filename or arbitrary payload bytes.
+                match = re.search(r'"meeting_id"\s*:\s*"?(\d+)"?', raw_text)
+                if match is not None and int(match.group(1)) == expected_id:
+                    return True
+        return False
 
     def health(self) -> dict[str, Any]:
         pending_count = self._entry_count(self.pending_dir)

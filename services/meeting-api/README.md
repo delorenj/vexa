@@ -50,6 +50,15 @@ Bot lifecycle management service. Handles meeting CRUD, voice agent controls (TT
 - `GET /health/recording-spool` — pending bytes/entries, terminal failures,
   quarantined corruption, oldest backlog age, and last replay result (`503`
   while operator action or replay is pending)
+- `GET /health/deferred-transcription` — pending, overdue, permanent/exhausted
+  final-transcript recoveries and the last bounded sweep result (`503` when a
+  recovery is overdue or requires operator action)
+
+If deferred final ASR wins the collector serialization race, the exact late
+live Redis payload is moved atomically out of the user-visible segment hash to
+`meeting:{meeting_id}:deferred-live-quarantine` without a TTL. A durable
+`deferred_live_transcript_quarantine_meetings` set indexes meetings requiring
+operator inspection; the quarantined payload is never merged automatically.
 
 ## How
 
@@ -65,11 +74,18 @@ Bot lifecycle management service. Handles meeting CRUD, voice agent controls (TT
 | `CORS_ORIGINS` | no | `http://localhost:3000,...` | Comma-separated CORS origins |
 | `ADMIN_TOKEN` | yes | — | Secret for minting meeting JWTs |
 | `TRANSCRIPTION_COLLECTOR_URL` | no | `http://transcription-collector:8000` | Transcription collector |
+| `TRANSCRIPTION_SERVICE_URL` | yes for deferred ASR | — | ASR endpoint used for final-recording recovery |
 | `RECORDING_SPOOL_DIR` | no | `/data/recordings/meeting-api-spool` | Persistent recording chunk spool root |
 | `RECORDING_SPOOL_REPLAY_INTERVAL_SECONDS` | no | `30` | Seconds between bounded replay passes |
 | `RECORDING_SPOOL_BATCH_SIZE` | no | `25` | Maximum entries attempted per replay pass |
 | `RECORDING_SPOOL_MAX_ATTEMPTS` | no | `12` | Attempts before an entry is retained in `failed/` for operator recovery |
 | `RECORDING_SPOOL_RETRY_MAX_SECONDS` | no | `300` | Maximum per-entry exponential retry delay |
+| `DEFERRED_TRANSCRIPTION_MAX_ATTEMPTS` | no | `8` | Attempts before a final-transcript recovery becomes permanent/exhausted |
+| `DEFERRED_TRANSCRIPTION_RETRY_BASE_SECONDS` | no | `60` | Initial final-transcript exponential retry delay |
+| `DEFERRED_TRANSCRIPTION_RETRY_MAX_SECONDS` | no | `3600` | Maximum final-transcript retry delay |
+| `DEFERRED_TRANSCRIPTION_LEASE_SECONDS` | no | `900` | Durable claim lease; must exceed bounded conversion plus ASR timeouts |
+| `DEFERRED_TRANSCRIPTION_INITIAL_GRACE_SECONDS` | no | `60` | Durable collector-drain grace before the first deferred attempt; values below the live immutability window plus two collector passes are raised to that safety floor |
+| `DEFERRED_TRANSCRIPTION_SWEEP_BATCH_SIZE` | no | `10` | Maximum recovery candidates examined per periodic sweep |
 
 ## Production Readiness
 

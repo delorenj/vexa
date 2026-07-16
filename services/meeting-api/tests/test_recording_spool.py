@@ -259,6 +259,40 @@ def test_storage_key_segments_are_single_safe_components():
     assert control_character.value.status_code == 422
 
 
+@pytest.mark.parametrize(
+    "directory_name",
+    ["pending_dir", "tmp_dir", "failed_dir", "quarantine_dir"],
+)
+def test_recovery_is_blocked_by_every_identifiable_unresolved_spool_state(
+    tmp_path: Path, directory_name: str
+):
+    spool = RecordingSpool(tmp_path / "spool")
+    spool.persist(_chunk(), b"recording-chunk")
+    source = next(spool.pending_dir.iterdir())
+    destination_dir = getattr(spool, directory_name)
+    if destination_dir != spool.pending_dir:
+        source.rename(destination_dir / source.name)
+
+    assert spool.has_pending_for_meeting(TEST_MEETING_ID) is True
+    assert spool.has_pending_for_meeting(TEST_MEETING_ID + 1) is False
+
+
+def test_damaged_quarantine_metadata_still_blocks_when_meeting_is_identifiable(
+    tmp_path: Path,
+):
+    spool = RecordingSpool(tmp_path / "spool")
+    spool.persist(_chunk(), b"recording-chunk")
+    source = next(spool.pending_dir.iterdir())
+    quarantined = spool.quarantine_dir / "damaged-source"
+    source.rename(quarantined)
+    (quarantined / "metadata.json").write_text(
+        f'{{"meeting_id": {TEST_MEETING_ID}, "truncated":',
+        encoding="utf-8",
+    )
+
+    assert spool.has_pending_for_meeting(TEST_MEETING_ID) is True
+
+
 @pytest.mark.asyncio
 async def test_minio_outage_is_accepted_after_atomic_spool_commit(tmp_path: Path):
     meeting = make_meeting(data={})
