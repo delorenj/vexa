@@ -123,19 +123,23 @@ print("collector-canary-ok")
 
 RECOVERY_STATE_PROGRAM = r"""import asyncio
 import sys
+from urllib.request import urlopen
 
-import redis.asyncio as aioredis
-
-from meeting_api.collector.db_writer import (
-    COLLECTOR_INVALID_QUARANTINE_INDEX,
-    DEFERRED_LIVE_QUARANTINE_INDEX,
-)
-from meeting_api.config import REDIS_URL
 from meeting_api.deferred_transcription import deferred_transcription_health
 from meeting_api.recordings import get_recording_spool
 
 
+def check_collector_health():
+    # This endpoint is PEL-aware and also fails on both transcript quarantine
+    # indexes. A fresh canary alone cannot prove old user messages are unstuck.
+    with urlopen("http://127.0.0.1:8080/health/collector", timeout=10) as response:
+        if response.status != 200:
+            raise RuntimeError("collector health degraded")
+
+
 async def check_recovery_state():
+    await asyncio.to_thread(check_collector_health)
+
     spool = await asyncio.to_thread(get_recording_spool().health)
     if spool.get("status") != "ok":
         raise RuntimeError("recording spool backlog")
@@ -143,23 +147,6 @@ async def check_recovery_state():
     deferred = await deferred_transcription_health()
     if deferred.get("status") != "ok":
         raise RuntimeError("deferred transcription backlog")
-
-    client = aioredis.from_url(
-        REDIS_URL,
-        decode_responses=True,
-        socket_timeout=10,
-        socket_connect_timeout=5,
-    )
-    try:
-        quarantine_indexes = (
-            DEFERRED_LIVE_QUARANTINE_INDEX,
-            COLLECTOR_INVALID_QUARANTINE_INDEX,
-        )
-        for quarantine_index in quarantine_indexes:
-            if int(await client.scard(quarantine_index)) != 0:
-                raise RuntimeError("transcript quarantine")
-    finally:
-        await client.aclose()
 
 
 try:

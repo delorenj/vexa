@@ -105,6 +105,38 @@ async def test_live_writer_reports_deferred_final_won_serialization():
     assert stored is False
 
 
+def test_quarantine_script_fails_before_source_deletion():
+    from meeting_api.collector.db_writer import _COMPARE_AND_QUARANTINE_SCRIPT
+
+    script = _COMPARE_AND_QUARANTINE_SCRIPT
+    assert script.count('redis.call("TYPE", key)') == 1
+    assert 'index_type ~= "none" and index_type ~= "set"' in script
+    assert 'quarantine_type ~= "none" and quarantine_type ~= "hash"' in script
+    assert script.index('redis.call("SADD", KEYS[3], ARGV[1])') < script.rindex(
+        'redis.call("HDEL", KEYS[1], matching_fields[index])'
+    )
+
+
+@pytest.mark.asyncio
+async def test_quarantine_eval_error_has_no_fallback_delete():
+    from redis.exceptions import ResponseError
+
+    from meeting_api.collector.db_writer import quarantine_blocked_live_segments
+
+    redis_c = AsyncMock()
+    redis_c.eval = AsyncMock(side_effect=ResponseError("wrong type"))
+    redis_c.hdel = AsyncMock()
+
+    with pytest.raises(ResponseError):
+        await quarantine_blocked_live_segments(
+            redis_c,
+            42,
+            {"segment": "serialized-snapshot"},
+        )
+
+    redis_c.hdel.assert_not_awaited()
+
+
 @pytest.fixture
 def mock_redis():
     """Mock Redis client for db_writer tests."""
@@ -321,8 +353,11 @@ class TestProcessRedisToPostgres:
         )
         assert args[6:] == ("seg-late", serialized)
         assert 'redis.call("HGET", KEYS[1], field) == snapshot' in script
-        assert 'redis.call("HSET", KEYS[2], field, snapshot)' in script
-        assert 'redis.call("HDEL", KEYS[1], field)' in script
+        assert (
+            'redis.call("HSET", KEYS[2], matching_fields[index], '
+            'matching_values[index])'
+        ) in script
+        assert 'redis.call("HDEL", KEYS[1], matching_fields[index])' in script
         assert 'redis.call("SADD", KEYS[3], ARGV[1])' in script
         mock_redis.pipeline.assert_not_called()
         mock_redis.hdel.assert_not_awaited()

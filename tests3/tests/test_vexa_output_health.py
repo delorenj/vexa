@@ -324,8 +324,11 @@ class OutputHealthTests(unittest.TestCase):
         recovery_program = next(
             value for value in runner.inputs if "recovery-health-ok" in value
         )
-        self.assertIn("DEFERRED_LIVE_QUARANTINE_INDEX", recovery_program)
-        self.assertIn("COLLECTOR_INVALID_QUARANTINE_INDEX", recovery_program)
+        self.assertIn(
+            "http://127.0.0.1:8080/health/collector", recovery_program
+        )
+        self.assertIn("urlopen", recovery_program)
+        self.assertNotIn("redis.asyncio", recovery_program)
         self.assertIn("deferred_transcription_health", recovery_program)
         self.assertIn("get_recording_spool", recovery_program)
         self.assertNotIn("do-not-expose-secret", recovery_program)

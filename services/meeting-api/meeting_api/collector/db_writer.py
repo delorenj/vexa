@@ -31,20 +31,51 @@ return removed
 """
 
 _COMPARE_AND_QUARANTINE_SCRIPT = r"""
-local moved = 0
+local function key_type(key)
+    local result = redis.call("TYPE", key)
+    if type(result) == "table" then
+        return result["ok"]
+    end
+    return result
+end
+
+local source_type = key_type(KEYS[1])
+local quarantine_type = key_type(KEYS[2])
+local index_type = key_type(KEYS[3])
+if source_type ~= "none" and source_type ~= "hash" then
+    return redis.error_reply("collector source key has incompatible type")
+end
+if quarantine_type ~= "none" and quarantine_type ~= "hash" then
+    return redis.error_reply("collector quarantine key has incompatible type")
+end
+if index_type ~= "none" and index_type ~= "set" then
+    return redis.error_reply("collector quarantine index has incompatible type")
+end
+
+local matching_fields = {}
+local matching_values = {}
 for index = 2, #ARGV, 2 do
     local field = ARGV[index]
     local snapshot = ARGV[index + 1]
     if redis.call("HGET", KEYS[1], field) == snapshot then
-        redis.call("HSET", KEYS[2], field, snapshot)
-        redis.call("HDEL", KEYS[1], field)
-        moved = moved + 1
+        table.insert(matching_fields, field)
+        table.insert(matching_values, snapshot)
     end
 end
-if moved > 0 then
-    redis.call("SADD", KEYS[3], ARGV[1])
+if #matching_fields == 0 then
+    return 0
 end
-return moved
+
+-- Redis script errors do not roll back prior writes. Preserve the source until
+-- every discovery write has succeeded, then delete the exact matching fields.
+for index = 1, #matching_fields do
+    redis.call("HSET", KEYS[2], matching_fields[index], matching_values[index])
+end
+redis.call("SADD", KEYS[3], ARGV[1])
+for index = 1, #matching_fields do
+    redis.call("HDEL", KEYS[1], matching_fields[index])
+end
+return #matching_fields
 """
 
 
@@ -178,7 +209,8 @@ async def _quarantine_segments_if_unchanged(
     reader, while the durable index gives operators a bounded discovery path.
     The Lua compare closes the HGETALL-to-HDEL race: if a producer updated a
     field after this collector read it, the newer value remains visible for
-    the next pass. A failed command leaves the source value untouched.
+    the next pass. Key types are checked before any write, and source deletion
+    happens only after the quarantine and its discovery index are durable.
     """
     if not segments:
         return 0
