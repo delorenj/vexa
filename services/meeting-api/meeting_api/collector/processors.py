@@ -3,6 +3,7 @@ import json
 import os
 import hmac
 import base64
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
@@ -25,7 +26,30 @@ def _b64url_decode(data: str) -> bytes:
     padding = '=' * (-len(data) % 4)
     return base64.urlsafe_b64decode(data + padding)
 
-def verify_meeting_token(token: str) -> Optional[dict]:
+
+def _meeting_id(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if normalized <= 0 or str(normalized) != str(value):
+        return None
+    return normalized
+
+
+@dataclass(frozen=True)
+class MeetingTokenValidation:
+    """Cryptographic/immutable-claim validity plus separate freshness state."""
+
+    claims: dict[str, Any]
+    expired: bool
+
+
+def validate_meeting_token(token: str) -> Optional[MeetingTokenValidation]:
+    """Validate an HS256 MeetingToken without rejecting it solely for age."""
+
     try:
         if not token:
             return None
@@ -41,6 +65,8 @@ def verify_meeting_token(token: str) -> Optional[dict]:
         payload_json = _b64url_decode(payload_b64)
         header = json.loads(header_json)
         payload = json.loads(payload_json)
+        if not isinstance(header, dict) or not isinstance(payload, dict):
+            return None
         if header.get('alg') != 'HS256' or header.get('typ') != 'JWT':
             return None
         signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
@@ -48,20 +74,35 @@ def verify_meeting_token(token: str) -> Optional[dict]:
         expected_b64 = _b64url_encode(expected_sig)
         if not hmac.compare_digest(expected_b64, signature_b64):
             return None
-        # Basic claims checks
-        now = int(datetime.now(timezone.utc).timestamp())
-        if 'exp' in payload and int(payload['exp']) < now:
-            return None
-        if payload.get('aud') != 'transcription-collector' or payload.get('iss') != 'meeting-api':
+        if (
+            payload.get('aud') != 'transcription-collector'
+            or payload.get('iss') != 'meeting-api'
+        ):
             return None
         if payload.get('scope') != 'transcribe:write':
             return None
-        if 'meeting_id' not in payload:
+        if _meeting_id(payload.get('meeting_id')) is None:
             return None
-        return payload
+        expires_at = payload.get('exp')
+        if isinstance(expires_at, bool) or not isinstance(expires_at, int):
+            return None
+        now = int(datetime.now(timezone.utc).timestamp())
+        return MeetingTokenValidation(
+            claims=dict(payload),
+            expired=expires_at <= now,
+        )
     except Exception as e:
         logger.warning(f"MeetingToken verification failed: {e}")
         return None
+
+
+def verify_meeting_token(token: str) -> Optional[dict[str, Any]]:
+    """Validate a MeetingToken at a freshness-enforcing external boundary."""
+
+    validation = validate_meeting_token(token)
+    if validation is None or validation.expired:
+        return None
+    return validation.claims
 
 async def process_session_start_event(message_id: str, stream_data: Dict[str, Any], db: AsyncSession, user: None, meeting: Meeting, redis_c: aioredis.Redis) -> bool:
     """Processes a session_start event.
@@ -162,21 +203,54 @@ async def process_stream_message(message_id: str, message_data: Dict[str, Any], 
                 # Verify MeetingToken and extract claims.
                 # Internal Redis stream messages are trusted — if no token is
                 # present, fall back to stream_data fields directly.
+                token_present = 'token' in stream_data
                 token = stream_data.get('token')
-                claims = verify_meeting_token(token) if token else None
-                if claims:
-                    internal_meeting_id = int(claims.get('meeting_id'))
-                elif not token:
+                validation = (
+                    validate_meeting_token(token)
+                    if isinstance(token, str) and token
+                    else None
+                )
+                if validation is not None:
+                    internal_meeting_id = _meeting_id(
+                        validation.claims.get('meeting_id')
+                    )
+                    if internal_meeting_id is None:
+                        return False
+                    if 'meeting_id' in stream_data:
+                        payload_meeting_id = _meeting_id(
+                            stream_data.get('meeting_id')
+                        )
+                        if payload_meeting_id != internal_meeting_id:
+                            logger.warning(
+                                "Message %s (type: %s) has a MeetingToken/payload "
+                                "meeting mismatch. Leaving pending.",
+                                message_id,
+                                message_type,
+                            )
+                            return False
+                    if validation.expired:
+                        logger.info(
+                            "Message %s (type: %s) accepted with an authentic "
+                            "expired MeetingToken at the internal queue boundary.",
+                            message_id,
+                            message_type,
+                        )
+                elif not token_present:
                     # No token provided — trusted internal message
                     raw_mid = stream_data.get('meeting_id')
-                    if not raw_mid:
+                    internal_meeting_id = _meeting_id(raw_mid)
+                    if internal_meeting_id is None:
                         logger.warning(f"Message {message_id} (type: {message_type}) has no token and no meeting_id. Skipping.")
                         return True
-                    internal_meeting_id = int(raw_mid)
                     logger.debug(f"Message {message_id} accepted without token (internal stream)")
                 else:
-                    logger.warning(f"Message {message_id} (type: {message_type}) failed MeetingToken verification. Skipping.")
-                    return True
+                    logger.warning(
+                        "Message %s (type: %s) failed MeetingToken verification. "
+                        "Leaving pending.",
+                        message_id,
+                        message_type,
+                    )
+                    return False
 
                 # Process different message types
                 if message_type == "session_start":

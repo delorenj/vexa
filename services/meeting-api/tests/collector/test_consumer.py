@@ -1,8 +1,11 @@
 """Focused pending recovery tests for the transcription stream consumer."""
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, call, patch
 
 import pytest
 
@@ -11,6 +14,49 @@ from meeting_api.collector.consumer import (
     normalize_pending_message,
     reclaim_stale_messages_periodically,
 )
+from meeting_api.collector.processors import process_stream_message
+
+
+def _meeting_token(secret: str, *, meeting_id: int = 42) -> str:
+    header = {"alg": "HS256", "typ": "JWT"}
+    claims = {
+        "meeting_id": meeting_id,
+        "scope": "transcribe:write",
+        "iss": "meeting-api",
+        "aud": "transcription-collector",
+        "exp": 1,
+    }
+
+    def encode(value: dict) -> str:
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    header_b64 = encode(header)
+    claims_b64 = encode(claims)
+    signing_input = f"{header_b64}.{claims_b64}".encode()
+    signature = hmac.new(secret.encode(), signing_input, hashlib.sha256).digest()
+    signature_b64 = base64.urlsafe_b64encode(signature).rstrip(b"=").decode()
+    return f"{header_b64}.{claims_b64}.{signature_b64}"
+
+
+async def _reclaim_payload(payload: dict) -> tuple[object, AsyncMock]:
+    redis_c = AsyncMock()
+    redis_c.xpending_range.return_value = [
+        {"message_id": "5-0", "time_since_delivered": 90_000}
+    ]
+    redis_c.xclaim.return_value = [("5-0", {"payload": json.dumps(payload)})]
+    redis_c.xack.return_value = 1
+    with patch(
+        "meeting_api.collector.processors.async_session_local"
+    ) as mock_session_ctx:
+        mock_session_ctx.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
+        mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
+        result = await claim_stale_messages(
+            redis_c,
+            timeout_ms=60_000,
+            processor=process_stream_message,
+        )
+    return result, redis_c
 
 
 def test_pending_metadata_prefers_redis_py_time_since_delivered():
@@ -95,6 +141,59 @@ async def test_failed_reclaimed_processing_is_left_pending():
     assert result.errors == 1
     redis_c.xack.assert_not_awaited()
     redis_c.xdel.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reclaim_acks_authentic_expired_internal_token():
+    secret = "synthetic-admin-secret"
+    payload = {
+        "type": "transcription",
+        "meeting_id": "42",
+        "token": _meeting_token(secret),
+        "segments": [],
+    }
+    with patch.dict("os.environ", {"ADMIN_TOKEN": secret}, clear=True):
+        result, redis_c = await _reclaim_payload(payload)
+
+    assert result.acknowledged == 1
+    assert result.errors == 0
+    redis_c.xack.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_reclaim_leaves_invalid_signature_pending():
+    secret = "synthetic-admin-secret"
+    token = _meeting_token(secret)
+    token = token[:-1] + ("A" if token[-1] != "A" else "B")
+    payload = {
+        "type": "transcription",
+        "meeting_id": 42,
+        "token": token,
+        "segments": [],
+    }
+    with patch.dict("os.environ", {"ADMIN_TOKEN": secret}, clear=True):
+        result, redis_c = await _reclaim_payload(payload)
+
+    assert result.acknowledged == 0
+    assert result.errors == 1
+    redis_c.xack.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reclaim_leaves_authenticated_meeting_mismatch_pending():
+    secret = "synthetic-admin-secret"
+    payload = {
+        "type": "transcription",
+        "meeting_id": 43,
+        "token": _meeting_token(secret, meeting_id=42),
+        "segments": [],
+    }
+    with patch.dict("os.environ", {"ADMIN_TOKEN": secret}, clear=True):
+        result, redis_c = await _reclaim_payload(payload)
+
+    assert result.acknowledged == 0
+    assert result.errors == 1
+    redis_c.xack.assert_not_awaited()
 
 
 @pytest.mark.asyncio

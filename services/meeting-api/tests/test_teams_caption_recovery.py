@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import hmac
 import importlib.util
 import json
 import stat
 import sys
 from contextlib import AbstractAsyncContextManager
+from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Sequence
@@ -575,7 +578,52 @@ def test_apply_uses_one_transaction_and_exact_rerun_is_idempotent(
     assert rerun_connection.insert_calls == []
 
 
-def _pel_entry(*, meeting_id: int, session_uid: str, message_id: str) -> dict[str, Any]:
+def _meeting_token(
+    secret: str,
+    *,
+    meeting_id: int,
+    expires_at: int = 1,
+    claim_overrides: Mapping[str, Any] | None = None,
+) -> str:
+    header = {"alg": "HS256", "typ": "JWT"}
+    claims = {
+        "meeting_id": meeting_id,
+        "scope": "transcribe:write",
+        "iss": "meeting-api",
+        "aud": "transcription-collector",
+        "exp": expires_at,
+    }
+    claims.update(claim_overrides or {})
+
+    def encode(value: Mapping[str, Any]) -> str:
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    header_b64 = encode(header)
+    claims_b64 = encode(claims)
+    signing_input = f"{header_b64}.{claims_b64}".encode()
+    signature = hmac.new(secret.encode(), signing_input, hashlib.sha256).digest()
+    return (
+        f"{header_b64}.{claims_b64}."
+        f"{base64.urlsafe_b64encode(signature).rstrip(b'=').decode()}"
+    )
+
+
+def _tamper_token(token: str) -> str:
+    replacement = "A" if token[-1] != "A" else "B"
+    return token[:-1] + replacement
+
+
+def _pel_entry(
+    *,
+    meeting_id: int,
+    session_uid: str,
+    message_id: str,
+    segment_id: str | None = None,
+    token: str | None = None,
+    secret: str = "synthetic-admin-secret",
+    expires_at: int = 1,
+) -> dict[str, Any]:
     segment = {
         "start": 1.0,
         "end": 2.0,
@@ -583,13 +631,18 @@ def _pel_entry(*, meeting_id: int, session_uid: str, message_id: str) -> dict[st
         "speaker": "Synthetic PEL Speaker",
         "language": "en",
         "completed": True,
-        "segment_id": "synthetic-pel-segment",
+        "segment_id": segment_id or f"synthetic-pel-segment-{message_id}",
     }
     payload = {
         "meeting_id": str(meeting_id),
         "platform": "teams",
         "segments": [segment],
-        "token": "synthetic-noncredential-material",
+        "token": token
+        or _meeting_token(
+            secret,
+            meeting_id=meeting_id,
+            expires_at=expires_at,
+        ),
         "type": "transcription",
         "uid": session_uid,
     }
@@ -604,6 +657,45 @@ def _pel_entry(*, meeting_id: int, session_uid: str, message_id: str) -> dict[st
             [message_id, {"payload": json.dumps(payload, sort_keys=True)}]
         ],
     }
+
+
+def _pel_archive(
+    tmp_path: Path,
+    *,
+    count: int = 5,
+    secret: str = "synthetic-admin-secret",
+    expires_at: int = 1,
+    first_token: str | None = None,
+) -> Path:
+    return _write_archive(
+        tmp_path / "archive",
+        meetings=[
+            _meeting_row(
+                meeting_id=101,
+                session_uid=SESSION_ALPHA,
+                events=[(1000, "Synthetic", "archive-only")],
+            )
+        ],
+        sessions=[
+            _session_row(
+                meeting_id=101,
+                session_uid=SESSION_ALPHA,
+                row_id=501,
+            )
+        ],
+        pel_entries=[
+            _pel_entry(
+                meeting_id=101,
+                session_uid=SESSION_ALPHA,
+                message_id=f"{1000 + index}-0",
+                segment_id=f"synthetic-pel-segment-{index}",
+                token=first_token if index == 0 else None,
+                secret=secret,
+                expires_at=expires_at,
+            )
+            for index in range(count)
+        ],
+    )
 
 
 class _ReadOnlyRedis:
@@ -655,6 +747,8 @@ def test_pel_audit_calls_read_only_surfaces_and_reports_hashes_only(
     )
     archive = recovery.verify_archive(archive_path)
     stream, group, evidence = recovery.load_pel_evidence(archive)
+    raw_payload = evidence[0].stream_fields["payload"]
+    archived_token = json.loads(raw_payload)["token"]
     redis_client = _ReadOnlyRedis(evidence[0])
     postgres = _ReadOnlyPostgres(evidence[0])
     result = asyncio.run(
@@ -674,4 +768,475 @@ def test_pel_audit_calls_read_only_surfaces_and_reports_hashes_only(
     rendered = json.dumps(result, sort_keys=True)
     assert "synthetic pel text" not in rendered
     assert "Synthetic PEL Speaker" not in rendered
-    assert "synthetic-noncredential-material" not in rendered
+    assert archived_token not in rendered
+    assert raw_payload not in rendered
+
+
+class _PelTransaction(AbstractAsyncContextManager[None]):
+    def __init__(self, owner: Any, options: Mapping[str, Any]) -> None:
+        self.owner = owner
+        self.options = dict(options)
+
+    async def __aenter__(self) -> None:
+        self.owner.transactions += 1
+        self.owner.transaction_options.append(self.options)
+        return None
+
+    async def __aexit__(self, *args: Any) -> None:
+        return None
+
+
+class _PelApplyConnection:
+    def __init__(
+        self,
+        plan: Any,
+        *,
+        existing: bool = False,
+        corrupt_existing: bool = False,
+        corrupt_final: bool = False,
+    ) -> None:
+        self.plan = plan
+        self.transactions = 0
+        self.transaction_options: list[dict[str, Any]] = []
+        self.fetch_queries: list[str] = []
+        self.insert_calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.transcript_fetches = 0
+        self.corrupt_final = corrupt_final
+        self.transcripts = (
+            [dict(item.transcript_values) for item in plan.evidence] if existing else []
+        )
+        if corrupt_existing:
+            self.transcripts[0]["text"] = "conflicting synthetic value"
+
+    def transaction(self, **kwargs: Any) -> _PelTransaction:
+        return _PelTransaction(self, kwargs)
+
+    async def fetch(self, query: str, *_args: Any) -> list[dict[str, Any]]:
+        self.fetch_queries.append(query)
+        if "FROM meetings" in query:
+            return [
+                {"meeting_id": meeting_id}
+                for meeting_id in sorted(
+                    {item.meeting_id for item in self.plan.evidence}
+                )
+            ]
+        if "FROM meeting_sessions" in query:
+            return [
+                {
+                    "id": session.row_id,
+                    "meeting_id": session.meeting_id,
+                    "session_uid": session.session_uid,
+                    "session_start_time": session.session_start_time,
+                }
+                for session in self.plan.sessions
+            ]
+        if "FROM transcriptions AS transcript" in query:
+            assert "JOIN UNNEST($1::int[], $2::text[])" in query
+            self.transcript_fetches += 1
+            rows = [dict(row) for row in self.transcripts]
+            if self.corrupt_final and self.transcript_fetches > 1 and rows:
+                rows[0]["text"] = "post-insert conflict"
+            return rows
+        raise AssertionError("unexpected SQL surface")
+
+    async def fetchrow(self, query: str, *args: Any) -> dict[str, Any]:
+        self.insert_calls.append((query, args))
+        row = {
+            "meeting_id": args[0],
+            "start_time": args[1],
+            "end_time": args[2],
+            "text": args[3],
+            "speaker": args[4],
+            "language": args[5],
+            "session_uid": args[6],
+            "segment_id": args[7],
+        }
+        self.transcripts.append(row)
+        return {"meeting_id": args[0], "segment_id": args[7]}
+
+
+class _StrictReadOnlyRedis:
+    _WRITE_METHODS = {
+        "xack",
+        "xadd",
+        "xdel",
+        "xclaim",
+        "set",
+        "delete",
+        "unlink",
+        "hset",
+        "sadd",
+        "expire",
+    }
+
+    def __init__(
+        self,
+        plan: Any,
+        *,
+        conflict_message_id: str | None = None,
+    ) -> None:
+        self.plan = plan
+        self.conflict_message_id = conflict_message_id
+        self.calls: list[str] = []
+        self.by_id = {item.message_id: item for item in plan.evidence}
+
+    async def xrange(self, **kwargs: Any) -> list[Any]:
+        self.calls.append("xrange")
+        message_id = kwargs["min"]
+        item = self.by_id[message_id]
+        fields = dict(item.stream_fields)
+        if message_id == self.conflict_message_id:
+            fields["payload"] = fields["payload"] + " "
+        return [(message_id, fields)]
+
+    def __getattr__(self, name: str) -> Any:
+        if name.lower() in self._WRITE_METHODS:
+            raise AssertionError(f"Redis write method accessed: {name}")
+        raise AttributeError(name)
+
+
+def test_pel_plan_authenticates_and_classifies_expiration(
+    tmp_path: Path,
+) -> None:
+    secret = "synthetic-admin-secret"
+    expired_archive = _pel_archive(tmp_path / "expired", secret=secret)
+    expired = recovery.build_pel_recovery_plan(
+        recovery.verify_archive(expired_archive),
+        admin_secret=secret,
+        expected_meeting_ids=[101],
+        now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    summary = recovery.safe_pel_summary(expired)
+    assert summary["archive_count"] == 5
+    assert summary["token_verification"] == {
+        "hmac_signature": "VALID",
+        "immutable_claims": "VALID",
+        "meeting_claim_matches_payload": "VALID",
+        "expiration": {"EXPIRED": 5, "FRESH": 0},
+    }
+
+    fresh_archive = _pel_archive(
+        tmp_path / "fresh",
+        secret=secret,
+        expires_at=4_102_444_800,
+    )
+    fresh = recovery.build_pel_recovery_plan(
+        recovery.verify_archive(fresh_archive),
+        admin_secret=secret,
+        now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    assert recovery.safe_pel_summary(fresh)["token_verification"]["expiration"] == {
+        "EXPIRED": 0,
+        "FRESH": 5,
+    }
+
+
+@pytest.mark.parametrize(
+    ("token_factory", "expected_code"),
+    [
+        (
+            lambda secret: _tamper_token(_meeting_token(secret, meeting_id=101)),
+            "pel_token_signature_invalid",
+        ),
+        (
+            lambda secret: _meeting_token(
+                secret,
+                meeting_id=101,
+                claim_overrides={"aud": "wrong-audience"},
+            ),
+            "pel_token_claims_invalid",
+        ),
+        (
+            lambda secret: _meeting_token(secret, meeting_id=202),
+            "pel_token_meeting_mismatch",
+        ),
+    ],
+)
+def test_pel_token_signature_and_immutable_claims_fail_closed(
+    tmp_path: Path,
+    token_factory: Any,
+    expected_code: str,
+) -> None:
+    secret = "synthetic-admin-secret"
+    archive = _pel_archive(
+        tmp_path,
+        secret=secret,
+        first_token=token_factory(secret),
+    )
+    with pytest.raises(recovery.RecoveryRefusal) as refusal:
+        recovery.build_pel_recovery_plan(
+            recovery.verify_archive(archive),
+            admin_secret=secret,
+        )
+    assert refusal.value.code == expected_code
+
+
+def test_pel_apply_guards_precede_payload_parse_and_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    archive = _pel_archive(tmp_path)
+    verified = recovery.verify_archive(archive)
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("payload or credential access occurred too early")
+
+    monkeypatch.setattr(recovery, "build_pel_recovery_plan", forbidden)
+    monkeypatch.setattr(recovery, "_required_secret_from_environment", forbidden)
+
+    exit_code = recovery.main(["--archive", str(archive), "--pel-apply"])
+    refusal = json.loads(capsys.readouterr().err)
+    assert exit_code == 2
+    assert refusal["code"] == "pel_apply_confirmation_required"
+
+    exit_code = recovery.main(
+        [
+            "--archive",
+            str(archive),
+            "--pel-apply",
+            "--confirm-manifest-sha256",
+            verified.manifest_sha256,
+        ]
+    )
+    refusal = json.loads(capsys.readouterr().err)
+    assert exit_code == 2
+    assert refusal["code"] == "pel_apply_result_path_required"
+
+    exit_code = recovery.main(
+        [
+            "--archive",
+            str(archive),
+            "--pel-apply",
+            "--confirm-manifest-sha256",
+            verified.manifest_sha256,
+            "--result-path",
+            str(archive / "forbidden-result.json"),
+        ]
+    )
+    refusal = json.loads(capsys.readouterr().err)
+    assert exit_code == 2
+    assert refusal["code"] == "result_path_inside_source_archive"
+
+
+def test_pel_manifest_verification_and_plan_are_read_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret = "synthetic-admin-secret"
+    archive = _pel_archive(tmp_path / "valid", secret=secret)
+    monkeypatch.setenv("SYNTHETIC_ADMIN_SECRET", secret)
+
+    async def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("read-only PEL plan attempted a live operation")
+
+    monkeypatch.setattr(recovery, "run_pel_audit", forbidden)
+    monkeypatch.setattr(recovery, "run_pel_apply", forbidden)
+    exit_code = recovery.main(
+        [
+            "--archive",
+            str(archive),
+            "--pel-plan",
+            "--admin-secret-env",
+            "SYNTHETIC_ADMIN_SECRET",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert captured.err == ""
+    assert json.loads(captured.out)["mode"] == "PEL_PLAN_READ_ONLY"
+
+    invalid_archive = _pel_archive(tmp_path / "invalid", secret=secret)
+    pel_path = invalid_archive / "redis-collector-pel.json"
+    pel_path.write_text("not parsed", encoding="utf-8")
+    pel_path.chmod(0o600)
+
+    def parse_forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("archive payload parsed before manifest refusal")
+
+    monkeypatch.setattr(recovery, "build_pel_recovery_plan", parse_forbidden)
+    exit_code = recovery.main(
+        [
+            "--archive",
+            str(invalid_archive),
+            "--pel-plan",
+            "--admin-secret-env",
+            "SYNTHETIC_ADMIN_SECRET",
+        ]
+    )
+    refusal = json.loads(capsys.readouterr().err)
+    assert exit_code == 2
+    assert refusal["code"] == "manifest_mismatch"
+
+
+def test_pel_apply_uses_one_transaction_exact_pairs_and_reruns_cleanly(
+    tmp_path: Path,
+) -> None:
+    secret = "synthetic-admin-secret"
+    archive = _pel_archive(tmp_path, secret=secret)
+    plan = recovery.build_pel_recovery_plan(
+        recovery.verify_archive(archive), admin_secret=secret
+    )
+    redis_client = _StrictReadOnlyRedis(plan)
+    first_connection = _PelApplyConnection(plan)
+    inserted, present = asyncio.run(
+        recovery.apply_pel_with_clients(
+            plan,
+            redis_client=redis_client,
+            postgres_connection=first_connection,
+        )
+    )
+    assert (inserted, present) == (5, 0)
+    assert first_connection.transactions == 1
+    assert first_connection.transaction_options == [{"isolation": "serializable"}]
+    assert len(first_connection.insert_calls) == 5
+    assert redis_client.calls == ["xrange"] * 10
+    assert (
+        sum("FROM meetings" in query for query in first_connection.fetch_queries) == 2
+    )
+    assert (
+        sum(
+            "FROM meeting_sessions" in query for query in first_connection.fetch_queries
+        )
+        == 2
+    )
+    assert all(
+        "$1" in query and "$8" in query for query, _ in first_connection.insert_calls
+    )
+    assert all(args[3] not in query for query, args in first_connection.insert_calls)
+
+    rerun_redis = _StrictReadOnlyRedis(plan)
+    rerun_connection = _PelApplyConnection(plan, existing=True)
+    inserted, present = asyncio.run(
+        recovery.apply_pel_with_clients(
+            plan,
+            redis_client=rerun_redis,
+            postgres_connection=rerun_connection,
+        )
+    )
+    assert (inserted, present) == (0, 5)
+    assert rerun_connection.transactions == 1
+    assert rerun_connection.insert_calls == []
+    assert rerun_redis.calls == ["xrange"] * 10
+
+
+def test_pel_apply_refuses_exact_segment_conflict_and_stream_drift(
+    tmp_path: Path,
+) -> None:
+    secret = "synthetic-admin-secret"
+    archive = _pel_archive(tmp_path, secret=secret)
+    plan = recovery.build_pel_recovery_plan(
+        recovery.verify_archive(archive), admin_secret=secret
+    )
+    conflict_connection = _PelApplyConnection(
+        plan, existing=True, corrupt_existing=True
+    )
+    with pytest.raises(recovery.RecoveryRefusal) as transcript_refusal:
+        asyncio.run(
+            recovery.apply_pel_with_clients(
+                plan,
+                redis_client=_StrictReadOnlyRedis(plan),
+                postgres_connection=conflict_connection,
+            )
+        )
+    assert transcript_refusal.value.code == "pel_exact_segment_conflict"
+    assert conflict_connection.insert_calls == []
+
+    drifted_redis = _StrictReadOnlyRedis(
+        plan, conflict_message_id=plan.evidence[0].message_id
+    )
+    untouched_connection = _PelApplyConnection(plan)
+    with pytest.raises(recovery.RecoveryRefusal) as redis_refusal:
+        asyncio.run(
+            recovery.apply_pel_with_clients(
+                plan,
+                redis_client=drifted_redis,
+                postgres_connection=untouched_connection,
+            )
+        )
+    assert redis_refusal.value.code == "pel_redis_stream_entry_conflict"
+    assert untouched_connection.transactions == 0
+
+
+def test_pel_apply_rechecks_all_fingerprints_before_commit(
+    tmp_path: Path,
+) -> None:
+    secret = "synthetic-admin-secret"
+    archive = _pel_archive(tmp_path, secret=secret)
+    plan = recovery.build_pel_recovery_plan(
+        recovery.verify_archive(archive), admin_secret=secret
+    )
+    connection = _PelApplyConnection(plan, corrupt_final=True)
+    with pytest.raises(recovery.RecoveryRefusal) as refusal:
+        asyncio.run(
+            recovery.apply_pel_with_clients(
+                plan,
+                redis_client=_StrictReadOnlyRedis(plan),
+                postgres_connection=connection,
+            )
+        )
+    assert refusal.value.code == "pel_exact_segment_conflict"
+    assert connection.transactions == 1
+
+
+def test_pel_apply_cli_writes_atomic_redacted_0600_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret = "synthetic-admin-secret"
+    postgres_dsn = "synthetic-postgres-connection"
+    redis_url = "synthetic-redis-connection"
+    archive = _pel_archive(tmp_path, secret=secret)
+    verified = recovery.verify_archive(archive)
+    _, _, evidence = recovery.load_pel_evidence(verified)
+    raw_payload = evidence[0].stream_fields["payload"]
+    archived_token = json.loads(raw_payload)["token"]
+    result_path = tmp_path / "pel-result.json"
+    monkeypatch.setenv("SYNTHETIC_ADMIN_SECRET", secret)
+    monkeypatch.setenv("SYNTHETIC_POSTGRES_DSN", postgres_dsn)
+    monkeypatch.setenv("SYNTHETIC_REDIS_URL", redis_url)
+
+    async def fake_apply(*_args: Any, **_kwargs: Any) -> tuple[int, int]:
+        return 5, 0
+
+    monkeypatch.setattr(recovery, "run_pel_apply", fake_apply)
+    exit_code = recovery.main(
+        [
+            "--archive",
+            str(archive),
+            "--expected-meeting-id",
+            "101",
+            "--pel-apply",
+            "--confirm-manifest-sha256",
+            verified.manifest_sha256,
+            "--result-path",
+            str(result_path),
+            "--admin-secret-env",
+            "SYNTHETIC_ADMIN_SECRET",
+            "--postgres-dsn-env",
+            "SYNTHETIC_POSTGRES_DSN",
+            "--redis-url-env",
+            "SYNTHETIC_REDIS_URL",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert captured.err == ""
+    assert stat.S_IMODE(result_path.stat().st_mode) == 0o600
+    result = json.loads(result_path.read_text())
+    assert result["inserted_count"] == 5
+    assert result["already_present_count"] == 0
+    assert result["segments"]["status"] == "PRESENT"
+    rendered = captured.out + result_path.read_text()
+    for forbidden in (
+        secret,
+        postgres_dsn,
+        redis_url,
+        archived_token,
+        raw_payload,
+        "synthetic pel text",
+        "Synthetic PEL Speaker",
+    ):
+        assert forbidden not in rendered

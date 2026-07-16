@@ -3,10 +3,12 @@
 Tests process_stream_message, process_transcript_bundle, and process_speaker_event_message.
 All external I/O (DB, Redis) is mocked.
 """
+import base64
+import hashlib
+import hmac
 import pytest
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
-from datetime import datetime, timezone
 
 
 @pytest.fixture
@@ -26,6 +28,41 @@ def mock_redis():
     r.set = AsyncMock()
     r.delete = AsyncMock(return_value=1)
     return r
+
+
+def _meeting_token(
+    secret: str,
+    *,
+    meeting_id: int = 42,
+    expires_at: int = 1,
+    claim_overrides: dict | None = None,
+) -> str:
+    header = {"alg": "HS256", "typ": "JWT"}
+    claims = {
+        "meeting_id": meeting_id,
+        "scope": "transcribe:write",
+        "iss": "meeting-api",
+        "aud": "transcription-collector",
+        "exp": expires_at,
+    }
+    claims.update(claim_overrides or {})
+
+    def encode(value: dict) -> str:
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    header_b64 = encode(header)
+    claims_b64 = encode(claims)
+    signing_input = f"{header_b64}.{claims_b64}".encode()
+    signature = hmac.new(secret.encode(), signing_input, hashlib.sha256).digest()
+    signature_b64 = base64.urlsafe_b64encode(signature).rstrip(b"=").decode()
+    return f"{header_b64}.{claims_b64}.{signature_b64}"
+
+
+def _mock_db_context(mock_session_ctx: MagicMock) -> None:
+    mock_db = AsyncMock()
+    mock_session_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_db)
+    mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
 
 
 def _make_speaker_event(uid="sess-1", timestamp_ms=1000.0, event_type="speaking_start", name="Alice"):
@@ -169,27 +206,141 @@ class TestProcessStreamMessage:
         assert result is True
 
     async def test_unknown_message_type_returns_true(self, mock_redis):
-        from meeting_api.collector.processors import process_stream_message
+        from meeting_api.collector.processors import (
+            MeetingTokenValidation,
+            process_stream_message,
+        )
 
         payload = json.dumps({"type": "unknown_type", "token": "t"})
-        with patch("meeting_api.collector.processors.verify_meeting_token", return_value={"meeting_id": 1, "platform": "teams", "native_meeting_id": "abc"}):
+        with patch(
+            "meeting_api.collector.processors.validate_meeting_token",
+            return_value=MeetingTokenValidation(
+                claims={"meeting_id": 1}, expired=False
+            ),
+        ):
             with patch("meeting_api.collector.processors.async_session_local") as mock_session_ctx:
-                mock_db = AsyncMock()
-                mock_session_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_db)
-                mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
+                _mock_db_context(mock_session_ctx)
                 result = await process_stream_message("msg-1", {"payload": payload}, mock_redis)
 
         assert result is True
 
-    async def test_failed_token_verification_returns_true(self, mock_redis):
+    async def test_failed_token_verification_returns_false(self, mock_redis):
         from meeting_api.collector.processors import process_stream_message
 
         payload = json.dumps({"type": "transcription", "token": "bad-token"})
-        with patch("meeting_api.collector.processors.verify_meeting_token", return_value=None):
+        with patch("meeting_api.collector.processors.validate_meeting_token", return_value=None):
             with patch("meeting_api.collector.processors.async_session_local") as mock_session_ctx:
-                mock_db = AsyncMock()
-                mock_session_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_db)
-                mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
+                _mock_db_context(mock_session_ctx)
                 result = await process_stream_message("msg-1", {"payload": payload}, mock_redis)
 
+        assert result is False
+
+    async def test_authentic_expired_token_is_accepted_only_internally(
+        self, mock_redis
+    ):
+        from meeting_api.collector.processors import (
+            process_stream_message,
+            validate_meeting_token,
+            verify_meeting_token,
+        )
+
+        secret = "synthetic-admin-secret"
+        token = _meeting_token(secret, expires_at=1)
+        payload = json.dumps(
+            {
+                "type": "transcription",
+                "meeting_id": "42",
+                "token": token,
+                "segments": [],
+            }
+        )
+        with patch.dict("os.environ", {"ADMIN_TOKEN": secret}, clear=True):
+            validation = validate_meeting_token(token)
+            assert validation is not None and validation.expired is True
+            assert verify_meeting_token(token) is None
+            fresh_token = _meeting_token(secret, expires_at=4_102_444_800)
+            assert verify_meeting_token(fresh_token) is not None
+            with patch(
+                "meeting_api.collector.processors.async_session_local"
+            ) as mock_session_ctx:
+                _mock_db_context(mock_session_ctx)
+                result = await process_stream_message(
+                    "msg-expired", {"payload": payload}, mock_redis
+                )
+
         assert result is True
+
+    async def test_invalid_signature_fails_closed(self, mock_redis):
+        from meeting_api.collector.processors import process_stream_message
+
+        secret = "synthetic-admin-secret"
+        token = _meeting_token(secret, expires_at=1)
+        token = token[:-1] + ("A" if token[-1] != "A" else "B")
+        payload = json.dumps(
+            {
+                "type": "transcription",
+                "meeting_id": 42,
+                "token": token,
+                "segments": [],
+            }
+        )
+        with patch.dict("os.environ", {"ADMIN_TOKEN": secret}, clear=True):
+            with patch(
+                "meeting_api.collector.processors.async_session_local"
+            ) as mock_session_ctx:
+                _mock_db_context(mock_session_ctx)
+                result = await process_stream_message(
+                    "msg-invalid", {"payload": payload}, mock_redis
+                )
+
+        assert result is False
+
+    async def test_invalid_immutable_claims_fail_closed(self, mock_redis):
+        from meeting_api.collector.processors import process_stream_message
+
+        secret = "synthetic-admin-secret"
+        payload = json.dumps(
+            {
+                "type": "transcription",
+                "meeting_id": 42,
+                "token": _meeting_token(
+                    secret,
+                    expires_at=1,
+                    claim_overrides={"scope": "wrong-scope"},
+                ),
+                "segments": [],
+            }
+        )
+        with patch.dict("os.environ", {"ADMIN_TOKEN": secret}, clear=True):
+            with patch(
+                "meeting_api.collector.processors.async_session_local"
+            ) as mock_session_ctx:
+                _mock_db_context(mock_session_ctx)
+                result = await process_stream_message(
+                    "msg-invalid-claims", {"payload": payload}, mock_redis
+                )
+
+        assert result is False
+
+    async def test_authenticated_meeting_id_mismatch_fails_closed(self, mock_redis):
+        from meeting_api.collector.processors import process_stream_message
+
+        secret = "synthetic-admin-secret"
+        payload = json.dumps(
+            {
+                "type": "transcription",
+                "meeting_id": 43,
+                "token": _meeting_token(secret, meeting_id=42, expires_at=1),
+                "segments": [],
+            }
+        )
+        with patch.dict("os.environ", {"ADMIN_TOKEN": secret}, clear=True):
+            with patch(
+                "meeting_api.collector.processors.async_session_local"
+            ) as mock_session_ctx:
+                _mock_db_context(mock_session_ctx)
+                result = await process_stream_message(
+                    "msg-mismatch", {"payload": payload}, mock_redis
+                )
+
+        assert result is False

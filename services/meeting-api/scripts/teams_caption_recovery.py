@@ -3,7 +3,8 @@
 
 PLAN is the default and never opens a database or Redis connection.  APPLY is
 available only with an exact SHA256 confirmation for the verified archive
-manifest.  The PEL audit path is read-only by construction.
+manifest.  PEL PLAN and PEL AUDIT are read-only; PEL APPLY mutates only
+PostgreSQL and never writes to Redis.
 
 This tool intentionally emits no caption text, speaker identity, meeting URL,
 passcode, webhook value, token, or connection string.  Its public output is
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -30,7 +32,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 
 TOOL_NAME = "teams-caption-recovery"
-TOOL_VERSION = "v1"
+TOOL_VERSION = "v2"
 SEGMENT_PREFIX = "backfill:teams-caption:v1:"
 CAPTION_SUBSYSTEM = "📝 TEAMS CAPTION"
 DEFERRED_TRANSCRIPTION_SOURCE = "deferred_final_recording"
@@ -237,6 +239,32 @@ class PelEvidence:
     transcript_values: Mapping[str, Any]
 
 
+@dataclass(frozen=True)
+class PelRecoveryPlan:
+    manifest_sha256: str
+    stream: str
+    group: str
+    evidence: tuple[PelEvidence, ...]
+    sessions: tuple[ArchivedSession, ...]
+    expiration_by_message: Mapping[str, str]
+
+    @property
+    def archive_fingerprint_sha256(self) -> str:
+        return _sha256_json(sorted(item.stream_fingerprint for item in self.evidence))
+
+    @property
+    def transcript_set_sha256(self) -> str:
+        return _sha256_json(
+            sorted(item.transcript_fingerprint for item in self.evidence)
+        )
+
+
+@dataclass(frozen=True)
+class PelInsertPlanningResult:
+    missing: tuple[PelEvidence, ...]
+    present: tuple[PelEvidence, ...]
+
+
 def _presence(value: bool) -> str:
     return "PRESENT" if value else "ABSENT"
 
@@ -265,6 +293,77 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _b64url_encode(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(value: str, *, code: str) -> bytes:
+    if not isinstance(value, str) or not value:
+        _refuse(code)
+    try:
+        decoded = base64.b64decode(
+            value + "=" * (-len(value) % 4),
+            altchars=b"-_",
+            validate=True,
+        )
+    except (ValueError, TypeError):
+        _refuse(code)
+    if not hmac.compare_digest(_b64url_encode(decoded), value):
+        _refuse(code)
+    return decoded
+
+
+def _verify_pel_meeting_token(
+    token: str,
+    *,
+    admin_secret: str,
+    expected_meeting_id: int,
+    now: datetime,
+) -> str:
+    """Return FRESH/EXPIRED after signature and immutable-claim validation."""
+
+    if not isinstance(token, str) or not token or not admin_secret:
+        _refuse("pel_token_shape_invalid", meeting_id=expected_meeting_id)
+    parts = token.split(".")
+    if len(parts) != 3:
+        _refuse("pel_token_shape_invalid", meeting_id=expected_meeting_id)
+    header_b64, payload_b64, signature_b64 = parts
+    try:
+        header = json.loads(_b64url_decode(header_b64, code="pel_token_shape_invalid"))
+        claims = json.loads(_b64url_decode(payload_b64, code="pel_token_shape_invalid"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        _refuse("pel_token_shape_invalid", meeting_id=expected_meeting_id)
+    if not isinstance(header, dict) or not isinstance(claims, dict):
+        _refuse("pel_token_shape_invalid", meeting_id=expected_meeting_id)
+    if header.get("alg") != "HS256" or header.get("typ") != "JWT":
+        _refuse("pel_token_claims_invalid", meeting_id=expected_meeting_id)
+
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    expected_signature = hmac.new(
+        admin_secret.encode("utf-8"), signing_input, hashlib.sha256
+    ).digest()
+    actual_signature = _b64url_decode(signature_b64, code="pel_token_signature_invalid")
+    if not hmac.compare_digest(expected_signature, actual_signature):
+        _refuse("pel_token_signature_invalid", meeting_id=expected_meeting_id)
+
+    if (
+        claims.get("iss") != "meeting-api"
+        or claims.get("aud") != "transcription-collector"
+        or claims.get("scope") != "transcribe:write"
+    ):
+        _refuse("pel_token_claims_invalid", meeting_id=expected_meeting_id)
+    claim_meeting_id = _positive_int_value(
+        claims.get("meeting_id"), code="pel_token_claims_invalid"
+    )
+    if claim_meeting_id != expected_meeting_id:
+        _refuse("pel_token_meeting_mismatch", meeting_id=expected_meeting_id)
+    expires_at = claims.get("exp")
+    if isinstance(expires_at, bool) or not isinstance(expires_at, int):
+        _refuse("pel_token_claims_invalid", meeting_id=expected_meeting_id)
+    now_epoch = int(now.astimezone(timezone.utc).timestamp())
+    return "EXPIRED" if expires_at <= now_epoch else "FRESH"
 
 
 def _parse_utc_timestamp(value: Any, *, code: str) -> datetime:
@@ -1262,6 +1361,20 @@ def validate_apply_confirmation(
     return result_path
 
 
+def validate_pel_apply_confirmation(
+    archive: VerifiedArchive,
+    confirmation: str | None,
+    result_path: Path | None,
+) -> Path:
+    if not confirmation:
+        _refuse("pel_apply_confirmation_required")
+    if not hmac.compare_digest(confirmation, archive.manifest_sha256):
+        _refuse("pel_apply_confirmation_mismatch")
+    if result_path is None:
+        _refuse("pel_apply_result_path_required")
+    return result_path
+
+
 def validate_private_result_path(result_path: Path, *, archive_root: Path) -> Path:
     destination = result_path.expanduser()
     parent = destination.parent.resolve()
@@ -1558,6 +1671,122 @@ def load_pel_evidence(
     return stream, group, tuple(evidence)
 
 
+def build_pel_recovery_plan(
+    archive: VerifiedArchive,
+    *,
+    admin_secret: str,
+    expected_meeting_ids: Sequence[int] = (),
+    now: datetime | None = None,
+) -> PelRecoveryPlan:
+    """Parse manifest-verified PEL evidence and authenticate every token."""
+
+    stream, group, evidence = load_pel_evidence(archive)
+    if not evidence:
+        _refuse("pel_archive_empty")
+    actual_meeting_ids = sorted({item.meeting_id for item in evidence})
+    if expected_meeting_ids:
+        expected = list(expected_meeting_ids)
+        if (
+            any(isinstance(value, bool) or value <= 0 for value in expected)
+            or len(set(expected)) != len(expected)
+            or sorted(expected) != actual_meeting_ids
+        ):
+            _refuse("pel_expected_meetings_mismatch")
+
+    archived_sessions = load_archived_sessions(archive)
+    session_by_identity: dict[tuple[int, str], ArchivedSession] = {}
+    for item in evidence:
+        identity = (item.meeting_id, item.session_uid)
+        matches = [
+            session
+            for session in archived_sessions
+            if (session.meeting_id, session.session_uid) == identity
+        ]
+        if len(matches) != 1:
+            _refuse("pel_session_identity_mismatch", meeting_id=item.meeting_id)
+        session_by_identity[identity] = matches[0]
+
+    checked_at = now or datetime.now(timezone.utc)
+    if checked_at.tzinfo is None:
+        _refuse("pel_verification_time_invalid")
+    expiration_by_message: dict[str, str] = {}
+    for item in evidence:
+        try:
+            payload = json.loads(item.stream_fields["payload"])
+            token = payload["token"]
+        except (KeyError, TypeError, json.JSONDecodeError):
+            _refuse("pel_payload_invalid", meeting_id=item.meeting_id)
+        expiration_by_message[item.message_id] = _verify_pel_meeting_token(
+            token,
+            admin_secret=admin_secret,
+            expected_meeting_id=item.meeting_id,
+            now=checked_at,
+        )
+
+    return PelRecoveryPlan(
+        manifest_sha256=archive.manifest_sha256,
+        stream=stream,
+        group=group,
+        evidence=evidence,
+        sessions=tuple(session_by_identity[key] for key in sorted(session_by_identity)),
+        expiration_by_message=expiration_by_message,
+    )
+
+
+def _pel_expiration_counts(plan: PelRecoveryPlan) -> dict[str, int]:
+    return {
+        "EXPIRED": sum(
+            value == "EXPIRED" for value in plan.expiration_by_message.values()
+        ),
+        "FRESH": sum(value == "FRESH" for value in plan.expiration_by_message.values()),
+    }
+
+
+def safe_pel_summary(
+    plan: PelRecoveryPlan,
+    *,
+    mode: str = "PEL_PLAN_READ_ONLY",
+    segment_status: str = "NOT_CHECKED",
+) -> dict[str, Any]:
+    meetings = []
+    for meeting_id in sorted({item.meeting_id for item in plan.evidence}):
+        scoped = [item for item in plan.evidence if item.meeting_id == meeting_id]
+        meetings.append(
+            {
+                "meeting_id": meeting_id,
+                "archive_count": len(scoped),
+                "archive_fingerprint_sha256": _sha256_json(
+                    sorted(item.stream_fingerprint for item in scoped)
+                ),
+                "transcript_fingerprint_sha256": _sha256_json(
+                    sorted(item.transcript_fingerprint for item in scoped)
+                ),
+                "segment_status": segment_status,
+            }
+        )
+    return {
+        "tool": TOOL_NAME,
+        "version": TOOL_VERSION,
+        "mode": mode,
+        "manifest": "PRESENT",
+        "manifest_sha256": plan.manifest_sha256,
+        "archive_count": len(plan.evidence),
+        "archive_fingerprint_sha256": plan.archive_fingerprint_sha256,
+        "transcript_set_sha256": plan.transcript_set_sha256,
+        "token_verification": {
+            "hmac_signature": "VALID",
+            "immutable_claims": "VALID",
+            "meeting_claim_matches_payload": "VALID",
+            "expiration": _pel_expiration_counts(plan),
+        },
+        "segments": {
+            "count": len(plan.evidence),
+            "status": segment_status,
+        },
+        "meetings": meetings,
+    }
+
+
 def _redis_text(value: Any) -> str | None:
     if isinstance(value, str):
         return value
@@ -1586,6 +1815,233 @@ def _pending_message_id(value: Any) -> str | None:
     if not isinstance(value, Mapping):
         return None
     return _redis_text(value.get("message_id"))
+
+
+async def inspect_exact_redis_stream(
+    *,
+    stream: str,
+    evidence: Sequence[PelEvidence],
+    redis_client: Any,
+) -> dict[str, str]:
+    """Read exact stream IDs and classify them without invoking write methods."""
+
+    statuses: dict[str, str] = {}
+    for item in evidence:
+        rows = await redis_client.xrange(
+            name=stream, min=item.message_id, max=item.message_id, count=2
+        )
+        if not rows:
+            statuses[item.message_id] = "ABSENT"
+            continue
+        if len(rows) != 1:
+            statuses[item.message_id] = "CONFLICT"
+            continue
+        raw_id, raw_fields = rows[0]
+        live_id = _redis_text(raw_id)
+        live_fields = _normalize_stream_fields(raw_fields)
+        if live_id is None or live_fields is None:
+            statuses[item.message_id] = "CONFLICT"
+            continue
+        fingerprint = _sha256_json({"message_id": live_id, "fields": live_fields})
+        statuses[item.message_id] = (
+            "PRESENT"
+            if live_id == item.message_id
+            and hmac.compare_digest(fingerprint, item.stream_fingerprint)
+            else "CONFLICT"
+        )
+    return statuses
+
+
+async def require_exact_redis_stream(
+    plan: PelRecoveryPlan,
+    redis_client: Any,
+) -> None:
+    statuses = await inspect_exact_redis_stream(
+        stream=plan.stream,
+        evidence=plan.evidence,
+        redis_client=redis_client,
+    )
+    for item in plan.evidence:
+        status = statuses.get(item.message_id)
+        if status == "ABSENT":
+            _refuse("pel_redis_stream_entry_absent", meeting_id=item.meeting_id)
+        if status != "PRESENT":
+            _refuse("pel_redis_stream_entry_conflict", meeting_id=item.meeting_id)
+
+
+_PEL_MEETING_LOCK = """
+SELECT id AS meeting_id
+FROM meetings
+WHERE id = ANY($1::int[])
+ORDER BY id
+FOR UPDATE
+"""
+
+_PEL_SESSION_LOCK = """
+SELECT meeting_session.id, meeting_session.meeting_id,
+       meeting_session.session_uid, meeting_session.session_start_time
+FROM meeting_sessions AS meeting_session
+JOIN UNNEST($1::int[], $2::text[])
+    AS target(meeting_id, session_uid)
+  ON target.meeting_id = meeting_session.meeting_id
+ AND target.session_uid = meeting_session.session_uid
+ORDER BY meeting_session.meeting_id, meeting_session.id
+FOR UPDATE OF meeting_session
+"""
+
+_PEL_TRANSCRIPT_LOCK = """
+SELECT transcript.meeting_id,
+       transcript.start_time,
+       transcript.end_time,
+       transcript.text,
+       transcript.speaker,
+       transcript.language,
+       transcript.session_uid,
+       transcript.segment_id
+FROM transcriptions AS transcript
+JOIN UNNEST($1::int[], $2::text[])
+    AS target(meeting_id, segment_id)
+  ON target.meeting_id = transcript.meeting_id
+ AND target.segment_id = transcript.segment_id
+ORDER BY transcript.meeting_id, transcript.id
+FOR UPDATE OF transcript
+"""
+
+
+def _pel_target_arrays(
+    evidence: Sequence[PelEvidence],
+) -> tuple[list[int], list[str]]:
+    return (
+        [item.meeting_id for item in evidence],
+        [item.segment_id for item in evidence],
+    )
+
+
+def validate_pel_locked_identities(
+    plan: PelRecoveryPlan,
+    meeting_rows: Sequence[Mapping[str, Any]],
+    session_rows: Sequence[Mapping[str, Any]],
+) -> None:
+    expected_meetings = {item.meeting_id for item in plan.evidence}
+    try:
+        actual_meetings = {int(dict(row)["meeting_id"]) for row in meeting_rows}
+    except (KeyError, TypeError, ValueError, OverflowError):
+        _refuse("pel_live_meeting_identity_invalid")
+    if actual_meetings != expected_meetings or len(meeting_rows) != len(
+        expected_meetings
+    ):
+        _refuse("pel_live_meeting_identity_mismatch")
+
+    archived_sessions = {
+        (session.meeting_id, session.session_uid): session for session in plan.sessions
+    }
+    seen: set[tuple[int, str]] = set()
+    for raw_row in session_rows:
+        row = dict(raw_row)
+        try:
+            identity = (int(row["meeting_id"]), row["session_uid"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            _refuse("pel_live_session_identity_invalid")
+        archived = archived_sessions.get(identity)
+        if archived is None or identity in seen:
+            _refuse("pel_live_session_identity_mismatch", meeting_id=identity[0])
+        actual = {
+            "id": row.get("id"),
+            "meeting_id": identity[0],
+            "session_uid": identity[1],
+            "session_start_time": _iso_utc(
+                _coerce_db_timestamp(
+                    row.get("session_start_time"),
+                    code="pel_live_session_identity_invalid",
+                )
+            ),
+        }
+        if actual != archived.identity_payload():
+            _refuse("pel_live_session_identity_mismatch", meeting_id=identity[0])
+        seen.add(identity)
+    if seen != set(archived_sessions):
+        _refuse("pel_live_session_identity_mismatch")
+
+
+def plan_pel_transcript_inserts(
+    plan: PelRecoveryPlan,
+    rows: Sequence[Mapping[str, Any]],
+) -> PelInsertPlanningResult:
+    targets = {(item.meeting_id, item.segment_id): item for item in plan.evidence}
+    seen: set[tuple[int, str]] = set()
+    present: list[PelEvidence] = []
+    for raw_row in rows:
+        row = dict(raw_row)
+        try:
+            identity = (int(row["meeting_id"]), row["segment_id"])
+            fingerprint = _transcript_fingerprint(row)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            _refuse("pel_live_transcript_shape_invalid")
+        target = targets.get(identity)
+        if target is None or identity in seen:
+            _refuse("pel_exact_segment_conflict", meeting_id=identity[0])
+        if not hmac.compare_digest(fingerprint, target.transcript_fingerprint):
+            _refuse("pel_exact_segment_conflict", meeting_id=identity[0])
+        seen.add(identity)
+        present.append(target)
+    missing = [
+        item for item in plan.evidence if (item.meeting_id, item.segment_id) not in seen
+    ]
+    return PelInsertPlanningResult(missing=tuple(missing), present=tuple(present))
+
+
+async def inspect_pel_apply_state(
+    connection: Any,
+    plan: PelRecoveryPlan,
+) -> PelInsertPlanningResult:
+    meeting_ids = sorted({item.meeting_id for item in plan.evidence})
+    session_meeting_ids = [session.meeting_id for session in plan.sessions]
+    session_uids = [session.session_uid for session in plan.sessions]
+    transcript_meeting_ids, segment_ids = _pel_target_arrays(plan.evidence)
+    meeting_rows = await connection.fetch(_PEL_MEETING_LOCK, meeting_ids)
+    session_rows = await connection.fetch(
+        _PEL_SESSION_LOCK, session_meeting_ids, session_uids
+    )
+    transcript_rows = await connection.fetch(
+        _PEL_TRANSCRIPT_LOCK, transcript_meeting_ids, segment_ids
+    )
+    validate_pel_locked_identities(plan, meeting_rows, session_rows)
+    return plan_pel_transcript_inserts(plan, transcript_rows)
+
+
+async def apply_pel_with_clients(
+    plan: PelRecoveryPlan,
+    *,
+    redis_client: Any,
+    postgres_connection: Any,
+) -> tuple[int, int]:
+    """Insert exact archived PEL segments; Redis remains read-only."""
+
+    await require_exact_redis_stream(plan, redis_client)
+    inserted_count = 0
+    async with postgres_connection.transaction(isolation="serializable"):
+        insertion_plan = await inspect_pel_apply_state(postgres_connection, plan)
+        for item in insertion_plan.missing:
+            values = item.transcript_values
+            inserted = await postgres_connection.fetchrow(
+                _TRANSCRIPT_INSERT,
+                values["meeting_id"],
+                values["start_time"],
+                values["end_time"],
+                values["text"],
+                values.get("speaker"),
+                values.get("language"),
+                values.get("session_uid"),
+                values.get("segment_id"),
+            )
+            if inserted is not None:
+                inserted_count += 1
+
+        final_plan = await inspect_pel_apply_state(postgres_connection, plan)
+        if final_plan.missing or len(final_plan.present) != len(plan.evidence):
+            _refuse("pel_post_insert_verification_failed")
+        await require_exact_redis_stream(plan, redis_client)
+    return inserted_count, len(plan.evidence) - inserted_count
 
 
 async def audit_pel_with_clients(
@@ -1719,7 +2175,7 @@ async def audit_pel_with_clients(
 
 
 async def run_pel_audit(
-    archive: VerifiedArchive,
+    plan: PelRecoveryPlan,
     *,
     redis_url: str,
     postgres_dsn: str,
@@ -1728,7 +2184,6 @@ async def run_pel_audit(
         import asyncpg
         import redis.asyncio as redis_async
 
-        stream, group, evidence = load_pel_evidence(archive)
         redis_client = redis_async.Redis.from_url(redis_url, decode_responses=False)
         postgres_connection = await asyncpg.connect(postgres_dsn)
         try:
@@ -1736,9 +2191,9 @@ async def run_pel_audit(
                 isolation="repeatable_read", readonly=True
             ):
                 return await audit_pel_with_clients(
-                    stream=stream,
-                    group=group,
-                    evidence=evidence,
+                    stream=plan.stream,
+                    group=plan.group,
+                    evidence=plan.evidence,
                     redis_client=redis_client,
                     postgres_connection=postgres_connection,
                 )
@@ -1749,6 +2204,36 @@ async def run_pel_audit(
         raise
     except Exception:
         _refuse("pel_audit_failed")
+
+
+async def run_pel_apply(
+    plan: PelRecoveryPlan,
+    *,
+    redis_url: str,
+    postgres_dsn: str,
+) -> tuple[int, int]:
+    redis_client: Any = None
+    postgres_connection: Any = None
+    try:
+        import asyncpg
+        import redis.asyncio as redis_async
+
+        redis_client = redis_async.Redis.from_url(redis_url, decode_responses=False)
+        postgres_connection = await asyncpg.connect(postgres_dsn)
+        return await apply_pel_with_clients(
+            plan,
+            redis_client=redis_client,
+            postgres_connection=postgres_connection,
+        )
+    except RecoveryRefusal:
+        raise
+    except Exception:
+        _refuse("pel_apply_failed")
+    finally:
+        if postgres_connection is not None:
+            await postgres_connection.close()
+        if redis_client is not None:
+            await redis_client.aclose()
 
 
 def _required_secret_from_environment(name: str, *, code: str) -> str:
@@ -1769,7 +2254,7 @@ def _candidate_statuses(result: InsertPlanningResult) -> dict[str, str]:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Plan or explicitly apply a manifest-bound Teams caption recovery."
+            "Plan or explicitly apply manifest-bound Teams caption/PEL recovery."
         )
     )
     parser.add_argument("--archive", required=True, type=Path)
@@ -1782,7 +2267,21 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true")
-    mode.add_argument("--pel-audit", action="store_true")
+    mode.add_argument(
+        "--pel-plan",
+        action="store_true",
+        help="Authenticate archived PEL evidence without live connections.",
+    )
+    mode.add_argument(
+        "--pel-audit",
+        action="store_true",
+        help="Read-only Redis/PostgreSQL audit of archived PEL evidence.",
+    )
+    mode.add_argument(
+        "--pel-apply",
+        action="store_true",
+        help="Manifest-confirmed PostgreSQL-only PEL recovery.",
+    )
     parser.add_argument(
         "--live-check",
         action="store_true",
@@ -1790,12 +2289,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--confirm-manifest-sha256")
     parser.add_argument("--result-path", type=Path)
+    parser.add_argument("--admin-secret-env", default="BLACKBIRD_ADMIN_SECRET")
     parser.add_argument("--postgres-dsn-env", default="BLACKBIRD_POSTGRES_DSN")
     parser.add_argument("--redis-url-env", default="BLACKBIRD_REDIS_URL")
     return parser
 
 
-def _emit(payload: Mapping[str, Any], *, stream: Any = sys.stdout) -> None:
+def _emit(payload: Mapping[str, Any], *, stream: Any = None) -> None:
+    destination = sys.stdout if stream is None else stream
     print(
         json.dumps(
             payload,
@@ -1804,7 +2305,7 @@ def _emit(payload: Mapping[str, Any], *, stream: Any = sys.stdout) -> None:
             ensure_ascii=False,
             allow_nan=False,
         ),
-        file=stream,
+        file=destination,
     )
 
 
@@ -1812,29 +2313,117 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.pel_audit:
-            if (
-                args.apply
-                or args.live_check
-                or args.confirm_manifest_sha256 is not None
-                or args.result_path is not None
+        pel_mode = args.pel_plan or args.pel_audit or args.pel_apply
+        if pel_mode:
+            if args.live_check:
+                _refuse("pel_mode_arguments_invalid")
+            if not args.pel_apply and (
+                args.confirm_manifest_sha256 is not None or args.result_path is not None
             ):
-                _refuse("pel_audit_arguments_invalid")
+                _refuse("pel_read_only_arguments_invalid")
+
+            # The manifest is verified before any archived PEL payload is parsed.
             archive = verify_archive(args.archive)
+            result_path: Path | None = None
+            if args.pel_apply:
+                result_path = validate_pel_apply_confirmation(
+                    archive,
+                    args.confirm_manifest_sha256,
+                    args.result_path,
+                )
+                preflight_private_result_path(result_path, archive_root=args.archive)
+
+            admin_secret = _required_secret_from_environment(
+                args.admin_secret_env, code="admin_secret_required"
+            )
+            pel_plan = build_pel_recovery_plan(
+                archive,
+                admin_secret=admin_secret,
+                expected_meeting_ids=args.expected_meeting_id,
+            )
+            if args.pel_plan:
+                _emit(safe_pel_summary(pel_plan))
+                return 0
+
             postgres_dsn = _required_secret_from_environment(
                 args.postgres_dsn_env, code="postgres_dsn_required"
             )
             redis_url = _required_secret_from_environment(
                 args.redis_url_env, code="redis_url_required"
             )
-            result = asyncio.run(
-                run_pel_audit(
-                    archive,
+            if args.pel_audit:
+                audit = asyncio.run(
+                    run_pel_audit(
+                        pel_plan,
+                        redis_url=redis_url,
+                        postgres_dsn=postgres_dsn,
+                    )
+                )
+                if audit["postgres"]["conflict"]:
+                    segment_status = "CONFLICT"
+                elif audit["postgres"]["exact"] == len(pel_plan.evidence):
+                    segment_status = "PRESENT"
+                elif audit["postgres"]["absent"] == len(pel_plan.evidence):
+                    segment_status = "ABSENT"
+                else:
+                    segment_status = "MIXED"
+                result = safe_pel_summary(
+                    pel_plan,
+                    mode="PEL_AUDIT_READ_ONLY",
+                    segment_status=segment_status,
+                )
+                result.update(
+                    {
+                        "redis_stream": audit["redis_stream"],
+                        "redis_pel": audit["redis_pel"],
+                        "postgres": audit["postgres"],
+                    }
+                )
+                audit_by_meeting = {
+                    item["meeting_id"]: item for item in audit["meetings"]
+                }
+                for meeting in result["meetings"]:
+                    meeting.update(audit_by_meeting[meeting["meeting_id"]])
+                _emit(result)
+                return 0
+
+            if result_path is None:
+                _refuse("pel_apply_result_path_required")
+            inserted_count, already_present_count = asyncio.run(
+                run_pel_apply(
+                    pel_plan,
                     redis_url=redis_url,
                     postgres_dsn=postgres_dsn,
                 )
             )
-            result["manifest_sha256"] = archive.manifest_sha256
+            result = safe_pel_summary(
+                pel_plan,
+                mode="PEL_APPLY",
+                segment_status="PRESENT",
+            )
+            result.update(
+                {
+                    "outcome": "APPLIED",
+                    "inserted_count": inserted_count,
+                    "already_present_count": already_present_count,
+                    "redis_stream": {
+                        "exact": len(pel_plan.evidence),
+                        "absent": 0,
+                        "conflict": 0,
+                    },
+                    "postgres": {
+                        "present": len(pel_plan.evidence),
+                        "absent": 0,
+                        "conflict": 0,
+                    },
+                    "result_file": "WRITTEN",
+                }
+            )
+            write_private_result_atomic(
+                result_path,
+                result,
+                archive_root=args.archive,
+            )
             _emit(result)
             return 0
 
