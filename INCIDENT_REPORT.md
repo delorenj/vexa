@@ -220,7 +220,10 @@ Private mode-0600 results are retained outside the immutable source archive at
   0. Deferred recovery pending/overdue/exhausted/permanent counts are all 0.
 - `vexa-output-health.timer` is enabled, active, and waiting on its ten-minute
   interval. Its scheduled 23:14:18 run exited 0 at 23:14:20 with result
-  `success`.
+  `success`. After integration, the temporary team-worktree `ExecStart`
+  override was removed; the effective unit now executes
+  `/home/delorenj/code/vexa/scripts/vexa-output-health.py`, and that exact
+  merged-root command exited 0 at 23:21:38.
 
 ## Validation and remaining limits
 
