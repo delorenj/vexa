@@ -185,7 +185,7 @@ async def health():
 @app.get("/health/recording-spool")
 async def health_recording_spool():
     """Recording durability backlog and terminal-failure health."""
-    payload = get_recording_spool().health()
+    payload = await asyncio.to_thread(get_recording_spool().health)
     return JSONResponse(
         status_code=200 if payload["status"] == "ok" else 503,
         content=payload,

@@ -562,7 +562,6 @@ class RecordingSpool:
         backlog = pending_count + failed_count + quarantined_count
         return {
             "status": "ok" if backlog == 0 else "degraded",
-            "spool_dir": str(self.root),
             "pending_entries": pending_count,
             "pending_bytes": pending_bytes,
             "failed_entries": failed_count,

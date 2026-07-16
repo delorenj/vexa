@@ -11,6 +11,7 @@ import os
 import uuid as uuid_lib
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
@@ -85,6 +86,17 @@ def _recording_numeric_id_for_session(
     identity = f"vexa-recording-v1\0{user_id}\0{meeting_id}\0{session_uid}"
     digest = hashlib.sha256(identity.encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big") % 900000000000 + 100000000000
+
+
+def _storage_key_segment(value: Any, field_name: str) -> str:
+    """Encode one caller-controlled value as exactly one object-key segment."""
+    if not isinstance(value, str) or not value or len(value) > 512:
+        raise HTTPException(status_code=422, detail=f"Invalid {field_name}")
+    if value in {".", ".."} or any(
+        ord(character) < 32 or ord(character) == 127 for character in value
+    ):
+        raise HTTPException(status_code=422, detail=f"Invalid {field_name}")
+    return quote(value, safe="-_.")
 
 
 def _to_bool(value, default: bool = False) -> bool:
@@ -611,7 +623,6 @@ def _spooled_result(chunk: RecordingChunk) -> dict[str, Any]:
 async def _accept_spooled_chunk(
     db: AsyncSession,
     chunk: RecordingChunk,
-    payload: bytes,
     failure: Exception,
 ) -> Response:
     logger.warning(
@@ -625,13 +636,42 @@ async def _accept_spooled_chunk(
         exc_info=True,
     )
     try:
-        entry = get_recording_spool().persist(chunk, payload)
+        await db.rollback()
+    except Exception:
+        logger.error(
+            "[recording-spool] database rollback failed after spool commit "
+            "receipt=%s; durable spool remains authoritative",
+            chunk.receipt_id[:12],
+            exc_info=True,
+        )
+    logger.warning(
+        "[recording-spool] accepted receipt=%s bytes=%s",
+        chunk.receipt_id[:12],
+        chunk.file_size_bytes,
+    )
+    return JSONResponse(status_code=202, content=_spooled_result(chunk))
+
+
+async def _persist_recording_chunk_write_ahead(
+    db: AsyncSession,
+    chunk: RecordingChunk,
+    payload: bytes,
+) -> RecordingChunk:
+    """Fsync a canonical replay source before any object-store side effect."""
+    try:
+        entry = await asyncio.to_thread(get_recording_spool().persist, chunk, payload)
     except Exception as spool_error:
+        try:
+            await db.rollback()
+        except Exception:
+            logger.error(
+                "[recording-spool] database rollback failed after spool persist failure",
+                exc_info=True,
+            )
         logger.critical(
-            "[recording-spool] durable persist failed for meeting_id=%s "
-            "session_uid=%s media_type=%s chunk_seq=%s error_type=%s",
+            "[recording-spool] write-ahead persist failed for meeting_id=%s "
+            "media_type=%s chunk_seq=%s error_type=%s",
             chunk.meeting_id,
-            chunk.session_uid,
             chunk.media_type,
             chunk.chunk_seq,
             type(spool_error).__name__,
@@ -641,23 +681,9 @@ async def _accept_spooled_chunk(
             status_code=500,
             detail="Recording could not be durably accepted",
         ) from spool_error
-
-    try:
-        await db.rollback()
-    except Exception:
-        logger.error(
-            "[recording-spool] database rollback failed after spool commit "
-            "receipt=%s; durable spool remains authoritative",
-            entry.chunk.receipt_id[:12],
-            exc_info=True,
-        )
-    logger.warning(
-        "[recording-spool] accepted receipt=%s path=%s bytes=%s",
-        entry.chunk.receipt_id[:12],
-        entry.chunk.storage_path,
-        entry.chunk.file_size_bytes,
-    )
-    return JSONResponse(status_code=202, content=_spooled_result(entry.chunk))
+    # A retry may have generated a different transient normalized-row ID and
+    # object path. The first fsync-committed entry is the canonical identity.
+    return entry.chunk
 
 
 async def replay_recording_spool_once(
@@ -796,6 +822,11 @@ async def internal_upload_recording(
 
     if not session_uid:
         raise HTTPException(status_code=422, detail="session_uid is required")
+    safe_session_uid = _storage_key_segment(session_uid, "session_uid")
+    safe_media_type = _storage_key_segment(media_type, "media_type")
+    safe_media_format = _storage_key_segment(media_format, "media_format")
+    if chunk_seq < 0 or chunk_seq > 2_147_483_647:
+        raise HTTPException(status_code=422, detail="Invalid chunk_seq")
 
     session_stmt = select(MeetingSession).where(
         MeetingSession.session_uid == session_uid
@@ -863,8 +894,8 @@ async def internal_upload_recording(
         recording_id = int(recording.id)
 
     storage_path = (
-        f"recordings/{meeting.user_id}/{recording_id}/{session_uid}/"
-        f"{media_type}/{chunk_seq:06d}.{media_format}"
+        f"recordings/{meeting.user_id}/{recording_id}/{safe_session_uid}/"
+        f"{safe_media_type}/{chunk_seq:06d}.{safe_media_format}"
     )
     content_type = {
         "wav": "audio/wav",
@@ -892,18 +923,20 @@ async def internal_upload_recording(
         metadata_mode=metadata_mode,
         request_metadata=meta,
     )
+    chunk = await _persist_recording_chunk_write_ahead(db, chunk, payload)
 
     try:
-        ensure_recording_object(get_storage_client(), chunk, payload)
+        storage = get_storage_client()
+        await asyncio.to_thread(ensure_recording_object, storage, chunk, payload)
     except Exception as storage_error:
-        return await _accept_spooled_chunk(db, chunk, payload, storage_error)
+        return await _accept_spooled_chunk(db, chunk, storage_error)
 
     try:
         return await _materialize_recording_chunk(db, chunk)
     except Exception as metadata_error:
         # The object is durable, but retain a local replay source until the
         # independently committed metadata receipt can be proven as well.
-        return await _accept_spooled_chunk(db, chunk, payload, metadata_error)
+        return await _accept_spooled_chunk(db, chunk, metadata_error)
 
 
 @router.get("/recordings", response_model=RecordingListResponse, summary="List recordings for the authenticated user")

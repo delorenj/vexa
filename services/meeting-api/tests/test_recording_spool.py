@@ -62,6 +62,22 @@ class _UnavailableStorage(_CreateOnlyStorage):
         raise ConnectionError("object storage unavailable")
 
 
+class _WriteAheadAssertingStorage(_CreateOnlyStorage):
+    def __init__(self, spool: RecordingSpool) -> None:
+        super().__init__()
+        self.spool = spool
+
+    def upload_file_if_absent(
+        self,
+        path: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> bool:
+        assert self.spool.pending_dir.exists()
+        assert len(list(self.spool.pending_dir.iterdir())) == 1
+        return super().upload_file_if_absent(path, data, content_type)
+
+
 class _SessionContext:
     def __init__(self, db: _StatefulMockDB) -> None:
         self.db = db
@@ -143,6 +159,104 @@ def test_create_only_local_storage_never_overwrites(tmp_path: Path):
     assert storage.upload_file_if_absent(path, b"original") is True
     assert storage.upload_file_if_absent(path, b"replacement") is False
     assert storage.download_file(path) == b"original"
+
+
+def test_retry_reuses_first_write_ahead_recording_id_and_path(tmp_path: Path):
+    payload = b"canonical-write-ahead"
+    spool = RecordingSpool(tmp_path / "spool")
+    first = _chunk(payload)
+    retry = RecordingChunk.create(
+        payload=payload,
+        meeting_id=first.meeting_id,
+        user_id=first.user_id,
+        recording_id=first.recording_id + 1,
+        session_uid=first.session_uid,
+        media_type=first.media_type,
+        media_format=first.media_format,
+        duration_seconds=first.duration_seconds,
+        sample_rate=first.sample_rate,
+        is_final=first.is_final,
+        chunk_seq=first.chunk_seq,
+        storage_path="recordings/different/transient/path.webm",
+        storage_backend=first.storage_backend,
+        content_type=first.content_type,
+        metadata_mode=first.metadata_mode,
+        request_metadata=first.request_metadata,
+    )
+
+    assert first.receipt_id == retry.receipt_id
+    spool.persist(first, payload)
+    canonical = spool.persist(retry, payload)
+
+    assert canonical.chunk.recording_id == first.recording_id
+    assert canonical.chunk.storage_path == first.storage_path
+
+
+@pytest.mark.asyncio
+async def test_success_path_fsyncs_spool_before_object_storage(tmp_path: Path):
+    meeting = make_meeting(data={})
+    db = _StatefulMockDB(session=make_session(), meeting=meeting)
+    spool = RecordingSpool(tmp_path / "spool", retry_base_seconds=0)
+    storage = _WriteAheadAssertingStorage(spool)
+    upload = _make_upload_call("audio", "webm")
+    upload["is_final"] = False
+
+    with (
+        patch.object(recordings_module, "get_storage_client", return_value=storage),
+        patch.object(recordings_module, "get_recording_spool", return_value=spool),
+        patch.object(
+            recordings_module,
+            "get_recording_metadata_mode",
+            return_value="meeting_data",
+        ),
+        patch.object(recordings_module.attributes, "flag_modified", MagicMock()),
+    ):
+        result = await recordings_module.internal_upload_recording(db=db, **upload)
+
+    assert result["status"] == "in_progress"
+    entry = _only_pending_entry(spool)
+    assert storage.objects[entry.chunk.storage_path] == b"x" * 1024
+    # Request handling never deletes the write-ahead source. Only replay may
+    # acknowledge it after fresh object and metadata proofs.
+    assert entry.payload_path.read_bytes() == b"x" * 1024
+
+
+@pytest.mark.asyncio
+async def test_spool_failure_prevents_object_store_side_effect(tmp_path: Path):
+    meeting = make_meeting(data={})
+    db = _StatefulMockDB(session=make_session(), meeting=meeting)
+    spool = RecordingSpool(tmp_path / "spool")
+    spool.persist = MagicMock(side_effect=OSError("simulated fsync failure"))
+    storage = _CreateOnlyStorage()
+    upload = _make_upload_call("audio", "webm")
+
+    with (
+        patch.object(recordings_module, "get_storage_client", return_value=storage),
+        patch.object(recordings_module, "get_recording_spool", return_value=spool),
+        patch.object(
+            recordings_module,
+            "get_recording_metadata_mode",
+            return_value="meeting_data",
+        ),
+        pytest.raises(HTTPException) as raised,
+    ):
+        await recordings_module.internal_upload_recording(db=db, **upload)
+
+    assert raised.value.status_code == 500
+    assert storage.create_attempts == 0
+    db.rollback.assert_awaited_once()
+
+
+def test_storage_key_segments_are_single_safe_components():
+    assert recordings_module._storage_key_segment(
+        "teams/session\\part", "session_uid"
+    ) == ("teams%2Fsession%5Cpart")
+    with pytest.raises(HTTPException) as dot_segment:
+        recordings_module._storage_key_segment("..", "session_uid")
+    with pytest.raises(HTTPException) as control_character:
+        recordings_module._storage_key_segment("audio\nvideo", "media_type")
+    assert dot_segment.value.status_code == 422
+    assert control_character.value.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -471,3 +585,5 @@ async def test_health_endpoint_reports_actionable_backlog(client, tmp_path: Path
     assert body["pending_bytes"] == len(payload)
     assert body["failed_entries"] == 0
     assert body["quarantined_entries"] == 0
+    assert "spool_dir" not in body
+    assert str(tmp_path) not in response.text

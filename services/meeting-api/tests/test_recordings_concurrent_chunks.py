@@ -61,6 +61,13 @@ from .conftest import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolated_recording_spool(tmp_path, monkeypatch):
+    spool = recordings_module.RecordingSpool(tmp_path / "recording-spool")
+    monkeypatch.setattr(recordings_module, "_recording_spool", spool)
+    return spool
+
+
 class MockResult(_BaseMockResult):
     """Extends conftest.MockResult with ``scalar_one()`` (raises if empty),
     matching SQLAlchemy 2.x semantics needed by the lock-FOR-UPDATE path
