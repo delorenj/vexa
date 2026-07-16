@@ -3,7 +3,7 @@ import json
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional
 
 import redis # For redis.exceptions
 import redis.asyncio as aioredis
@@ -16,6 +16,36 @@ from .config import BACKGROUND_TASK_INTERVAL, IMMUTABILITY_THRESHOLD
 logger = logging.getLogger(__name__)
 
 DEFERRED_LIVE_QUARANTINE_INDEX = "deferred_live_transcript_quarantine_meetings"
+COLLECTOR_INVALID_QUARANTINE_INDEX = "collector_invalid_transcript_quarantine_meetings"
+
+_COMPARE_AND_DELETE_SCRIPT = r"""
+local removed = 0
+for index = 1, #ARGV, 2 do
+    local field = ARGV[index]
+    local snapshot = ARGV[index + 1]
+    if redis.call("HGET", KEYS[1], field) == snapshot then
+        removed = removed + redis.call("HDEL", KEYS[1], field)
+    end
+end
+return removed
+"""
+
+_COMPARE_AND_QUARANTINE_SCRIPT = r"""
+local moved = 0
+for index = 2, #ARGV, 2 do
+    local field = ARGV[index]
+    local snapshot = ARGV[index + 1]
+    if redis.call("HGET", KEYS[1], field) == snapshot then
+        redis.call("HSET", KEYS[2], field, snapshot)
+        redis.call("HDEL", KEYS[1], field)
+        moved = moved + 1
+    end
+end
+if moved > 0 then
+    redis.call("SADD", KEYS[3], ARGV[1])
+end
+return moved
+"""
 
 
 @dataclass(frozen=True)
@@ -108,28 +138,92 @@ async def store_transcription_unless_deferred_final(
     return result.first() is not None
 
 
-async def quarantine_blocked_live_segments(
+def _flatten_segment_snapshots(segments: Dict[Any, Any]) -> list[Any]:
+    flattened: list[Any] = []
+    for field, snapshot in segments.items():
+        flattened.extend((field, snapshot))
+    return flattened
+
+
+async def delete_stored_segments_if_unchanged(
     redis_c: aioredis.Redis,
     meeting_id: int,
     segments: Dict[Any, Any],
-) -> None:
-    """Atomically move deferred-blocked live payloads out of the visible hash.
+) -> int:
+    """Acknowledge only the exact Redis values proven durable in Postgres."""
+    if not segments:
+        return 0
+    source_key = f"meeting:{meeting_id}:segments"
+    removed = await redis_c.eval(
+        _COMPARE_AND_DELETE_SCRIPT,
+        1,
+        source_key,
+        *_flatten_segment_snapshots(segments),
+    )
+    return int(removed or 0)
+
+
+async def _quarantine_segments_if_unchanged(
+    redis_c: aioredis.Redis,
+    meeting_id: int,
+    segments: Dict[Any, Any],
+    *,
+    quarantine_suffix: str,
+    quarantine_index: str,
+) -> int:
+    """Atomically preserve and hide only values matching the read snapshot.
 
     The exact serialized Redis values are retained without a TTL.  The
     quarantine hash is intentionally outside every user-visible transcript
     reader, while the durable index gives operators a bounded discovery path.
-    HSET and HDEL share one Redis transaction: a failed move leaves the source
-    segment untouched for the collector's next pass.
+    The Lua compare closes the HGETALL-to-HDEL race: if a producer updated a
+    field after this collector read it, the newer value remains visible for
+    the next pass. A failed command leaves the source value untouched.
     """
     if not segments:
-        return
+        return 0
     source_key = f"meeting:{meeting_id}:segments"
-    quarantine_key = f"meeting:{meeting_id}:deferred-live-quarantine"
-    pipeline = redis_c.pipeline(transaction=True)
-    pipeline.hset(quarantine_key, mapping=segments)
-    pipeline.sadd(DEFERRED_LIVE_QUARANTINE_INDEX, str(meeting_id))
-    pipeline.hdel(source_key, *segments.keys())
-    await pipeline.execute()
+    quarantine_key = f"meeting:{meeting_id}:{quarantine_suffix}"
+    moved = await redis_c.eval(
+        _COMPARE_AND_QUARANTINE_SCRIPT,
+        3,
+        source_key,
+        quarantine_key,
+        quarantine_index,
+        str(meeting_id),
+        *_flatten_segment_snapshots(segments),
+    )
+    return int(moved or 0)
+
+
+async def quarantine_blocked_live_segments(
+    redis_c: aioredis.Redis,
+    meeting_id: int,
+    segments: Dict[Any, Any],
+) -> int:
+    """Preserve late-live values excluded by a deferred-final commit."""
+    return await _quarantine_segments_if_unchanged(
+        redis_c,
+        meeting_id,
+        segments,
+        quarantine_suffix="deferred-live-quarantine",
+        quarantine_index=DEFERRED_LIVE_QUARANTINE_INDEX,
+    )
+
+
+async def quarantine_invalid_segments(
+    redis_c: aioredis.Redis,
+    meeting_id: int,
+    segments: Dict[Any, Any],
+) -> int:
+    """Preserve malformed/empty immutable values for operator inspection."""
+    return await _quarantine_segments_if_unchanged(
+        redis_c,
+        meeting_id,
+        segments,
+        quarantine_suffix="collector-invalid-quarantine",
+        quarantine_index=COLLECTOR_INVALID_QUARANTINE_INDEX,
+    )
 
 
 async def process_redis_to_postgres(redis_c: aioredis.Redis, local_transcription_filter=None):
@@ -148,7 +242,7 @@ async def process_redis_to_postgres(redis_c: aioredis.Redis, local_transcription
                 continue
 
             batch_to_store: list[PendingLiveTranscription] = []
-            segments_to_delete: Dict[int, Set[str]] = {}
+            invalid_segments: Dict[int, Dict[Any, Any]] = {}
 
             async with async_session_local() as db:
                 for meeting_id_str in meeting_ids_raw:
@@ -185,7 +279,9 @@ async def process_redis_to_postgres(redis_c: aioredis.Redis, local_transcription
 
                                     text = segment_data.get('text', '')
                                     if not text.strip():
-                                        segments_to_delete.setdefault(meeting_id, set()).add(seg_key)
+                                        invalid_segments.setdefault(meeting_id, {})[
+                                            seg_key
+                                        ] = segment_json
                                         continue
 
                                     batch_to_store.append(
@@ -206,12 +302,14 @@ async def process_redis_to_postgres(redis_c: aioredis.Redis, local_transcription
                                     )
                             except (json.JSONDecodeError, KeyError, ValueError, TypeError) as e:
                                 logger.error(f"Error processing segment {seg_key} for meeting {meeting_id}: {e}")
-                                segments_to_delete.setdefault(meeting_id, set()).add(seg_key)
+                                invalid_segments.setdefault(meeting_id, {})[
+                                    seg_key
+                                ] = segment_json
                     except Exception as e:
                         logger.error(f"Error processing meeting {meeting_id_str}: {e}", exc_info=True)
 
                 if batch_to_store:
-                    stored_segments: Dict[int, Set[str]] = {}
+                    stored_segments: Dict[int, Dict[Any, Any]] = {}
                     blocked_segments: Dict[int, Dict[Any, Any]] = {}
                     committed = False
                     try:
@@ -230,8 +328,10 @@ async def process_redis_to_postgres(redis_c: aioredis.Redis, local_transcription
                             )
                             if stored:
                                 stored_segments.setdefault(
-                                    pending.transcription.meeting_id, set()
-                                ).add(pending.redis_key)
+                                    pending.transcription.meeting_id, {}
+                                )[
+                                    pending.redis_key
+                                ] = pending.serialized_payload
                             else:
                                 blocked_segments.setdefault(
                                     pending.transcription.meeting_id, {}
@@ -253,19 +353,17 @@ async def process_redis_to_postgres(redis_c: aioredis.Redis, local_transcription
                         await db.rollback()
 
                     if committed:
-                        for meeting_id, seg_keys in stored_segments.items():
-                            segments_to_delete.setdefault(meeting_id, set()).update(
-                                seg_keys
+                        for meeting_id, segments in stored_segments.items():
+                            await delete_stored_segments_if_unchanged(
+                                redis_c, meeting_id, segments
                             )
                         for meeting_id, segments in blocked_segments.items():
                             await quarantine_blocked_live_segments(
                                 redis_c, meeting_id, segments
                             )
 
-                for meeting_id, seg_keys in segments_to_delete.items():
-                    if seg_keys:
-                        hash_key = f"meeting:{meeting_id}:segments"
-                        await redis_c.hdel(hash_key, *seg_keys)
+                for meeting_id, segments in invalid_segments.items():
+                    await quarantine_invalid_segments(redis_c, meeting_id, segments)
 
         except asyncio.CancelledError:
             logger.info("Redis-to-PostgreSQL processor task cancelled")

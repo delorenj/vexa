@@ -10,6 +10,8 @@ This command is intentionally idempotent and safe for a user-systemd timer:
   the MinIO network endpoint only when it is missing or lacks alias ``minio``;
 * the storage canary uses ``create_storage_client`` inside meeting-api and
   always cleans up its unique ``health/output-health/`` object.
+* durable recording/deferred-recovery backlog and late-live quarantine are
+  hard failures; the timer reports them but never destroys or auto-acks data.
 
 Container, project, network, service, fixture, URL, and timing defaults can be
 overridden with the ``VEXA_OUTPUT_*`` environment variables consumed by
@@ -34,7 +36,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Optional, Protocol, Sequence
 
 DEFAULT_ASR_EXPECTED_TEXT = (
-    "Hello, this is a test of the transcription service. " "Can you hear me clearly?"
+    "Hello, this is a test of the transcription service. Can you hear me clearly?"
 )
 
 STORAGE_CANARY_PROGRAM = r"""import sys
@@ -119,6 +121,56 @@ if failure_class is not None:
 print("collector-canary-ok")
 """
 
+RECOVERY_STATE_PROGRAM = r"""import asyncio
+import sys
+
+import redis.asyncio as aioredis
+
+from meeting_api.collector.db_writer import (
+    COLLECTOR_INVALID_QUARANTINE_INDEX,
+    DEFERRED_LIVE_QUARANTINE_INDEX,
+)
+from meeting_api.config import REDIS_URL
+from meeting_api.deferred_transcription import deferred_transcription_health
+from meeting_api.recordings import get_recording_spool
+
+
+async def check_recovery_state():
+    spool = await asyncio.to_thread(get_recording_spool().health)
+    if spool.get("status") != "ok":
+        raise RuntimeError("recording spool backlog")
+
+    deferred = await deferred_transcription_health()
+    if deferred.get("status") != "ok":
+        raise RuntimeError("deferred transcription backlog")
+
+    client = aioredis.from_url(
+        REDIS_URL,
+        decode_responses=True,
+        socket_timeout=10,
+        socket_connect_timeout=5,
+    )
+    try:
+        quarantine_indexes = (
+            DEFERRED_LIVE_QUARANTINE_INDEX,
+            COLLECTOR_INVALID_QUARANTINE_INDEX,
+        )
+        for quarantine_index in quarantine_indexes:
+            if int(await client.scard(quarantine_index)) != 0:
+                raise RuntimeError("transcript quarantine")
+    finally:
+        await client.aclose()
+
+
+try:
+    asyncio.run(check_recovery_state())
+except Exception as exc:
+    print("recovery-health-error:" + type(exc).__name__)
+    sys.exit(1)
+
+print("recovery-health-ok")
+"""
+
 
 class OutputHealthError(RuntimeError):
     """Base class whose type name is safe to emit in status logs."""
@@ -157,6 +209,14 @@ class CollectorCanaryError(OutputHealthError):
 
 
 class CollectorOutputUnhealthy(OutputHealthError):
+    pass
+
+
+class RecoveryStateProbeError(OutputHealthError):
+    pass
+
+
+class RecoveryOutputUnhealthy(OutputHealthError):
     pass
 
 
@@ -652,6 +712,39 @@ class OutputHealth:
             raise CollectorOutputUnhealthy from canary_error
         self._status("collector", "healthy")
 
+    def _recovery_state_probe(self) -> Optional[BaseException]:
+        if not self._container_ready(
+            self.config.meeting_api_container,
+            require_health=False,
+        ):
+            return RecoveryStateProbeError()
+        try:
+            result = self._run(
+                [
+                    self.config.docker_bin,
+                    "exec",
+                    "-i",
+                    self.config.meeting_api_container,
+                    "python",
+                    "-",
+                ],
+                input_text=RECOVERY_STATE_PROGRAM,
+                timeout=self.config.collector_timeout_seconds + 20.0,
+            )
+        except CommandBoundaryError as exc:
+            return exc
+        if result.returncode != 0:
+            return RecoveryStateProbeError()
+        if "recovery-health-ok" not in result.stdout.splitlines():
+            return RecoveryStateProbeError()
+        return None
+
+    def ensure_recovery_state(self) -> None:
+        probe_error = self._recovery_state_probe()
+        if probe_error is not None:
+            raise RecoveryOutputUnhealthy from probe_error
+        self._status("recovery", "healthy")
+
     def _network_entry(self) -> Optional[dict]:
         result = self._run(
             [
@@ -825,13 +918,15 @@ class OutputHealth:
             self._compose_up_storage()
             repaired = True
             self._wait_until(
-                lambda: self._container_ready(
-                    self.config.minio_container,
-                    require_health=False,
-                )
-                and self._container_ready(
-                    self.config.meeting_api_container,
-                    require_health=False,
+                lambda: (
+                    self._container_ready(
+                        self.config.minio_container,
+                        require_health=False,
+                    )
+                    and self._container_ready(
+                        self.config.meeting_api_container,
+                        require_health=False,
+                    )
                 )
             )
 
@@ -869,6 +964,14 @@ class OutputHealth:
         except Exception as exc:
             failed = True
             self._error("collector", exc)
+
+        # Durable backlogs and quarantined late-live payloads require explicit
+        # operator action. Never auto-delete, auto-ack, or hide them here.
+        try:
+            self.ensure_recovery_state()
+        except Exception as exc:
+            failed = True
+            self._error("recovery", exc)
 
         self._status("overall", "failed" if failed else "healthy")
         return 1 if failed else 0

@@ -56,7 +56,11 @@ from .collector.consumer import (
     normalize_pending_message,
     reclaim_stale_messages_periodically,
 )
-from .collector.db_writer import process_redis_to_postgres
+from .collector.db_writer import (
+    COLLECTOR_INVALID_QUARANTINE_INDEX,
+    DEFERRED_LIVE_QUARANTINE_INDEX,
+    process_redis_to_postgres,
+)
 from .collector.endpoints import router as collector_router
 
 logging.basicConfig(
@@ -250,6 +254,8 @@ async def health_collector():
         oldest_pending_idle_ms=None,
         consumer_count=None,
         max_consumer_idle_ms=None,
+        deferred_live_quarantine_meetings=None,
+        collector_invalid_quarantine_meetings=None,
     ):
         return {
             "lag": lag,
@@ -257,6 +263,8 @@ async def health_collector():
             "oldest_pending_idle_ms": oldest_pending_idle_ms,
             "consumer_count": consumer_count,
             "max_consumer_idle_ms": max_consumer_idle_ms,
+            "deferred_live_quarantine_meetings": deferred_live_quarantine_meetings,
+            "collector_invalid_quarantine_meetings": collector_invalid_quarantine_meetings,
             "stale_threshold_ms": PENDING_MSG_TIMEOUT_MS,
         }
 
@@ -301,6 +309,14 @@ async def health_collector():
         pending_count = nonnegative_int(our_group.get("pending"))
         if lag is None or pending_count is None:
             raise ValueError("Redis returned incomplete collector group metadata")
+        deferred_quarantine_count = nonnegative_int(
+            await rc.scard(DEFERRED_LIVE_QUARANTINE_INDEX)
+        )
+        invalid_quarantine_count = nonnegative_int(
+            await rc.scard(COLLECTOR_INVALID_QUARANTINE_INDEX)
+        )
+        if deferred_quarantine_count is None or invalid_quarantine_count is None:
+            raise ValueError("Redis returned incomplete quarantine metadata")
 
         pending_details = []
         scan_complete = pending_count <= PENDING_HEALTH_SCAN_LIMIT
@@ -339,6 +355,8 @@ async def health_collector():
             oldest_pending_idle_ms=oldest_pending_idle_ms,
             consumer_count=len(consumers),
             max_consumer_idle_ms=max(consumer_idle_values, default=0),
+            deferred_live_quarantine_meetings=deferred_quarantine_count,
+            collector_invalid_quarantine_meetings=invalid_quarantine_count,
         )
         max_consumer_idle_ms = response_payload["max_consumer_idle_ms"]
         status_code = (
@@ -347,6 +365,8 @@ async def health_collector():
                 not scan_complete
                 or oldest_pending_idle_ms > PENDING_MSG_TIMEOUT_MS
                 or (lag > 100 and max_consumer_idle_ms > 60_000)
+                or deferred_quarantine_count > 0
+                or invalid_quarantine_count > 0
             )
             else 200
         )

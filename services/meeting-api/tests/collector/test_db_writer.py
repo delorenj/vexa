@@ -113,6 +113,7 @@ def mock_redis():
     r.srem = AsyncMock()
     r.hgetall = AsyncMock(return_value={})
     r.hdel = AsyncMock()
+    r.eval = AsyncMock(return_value=1)
     r.pipeline = MagicMock()
     return r
 
@@ -216,8 +217,9 @@ class TestProcessRedisToPostgres:
 
         async def acknowledge(*_args):
             acknowledged.set()
+            return 1
 
-        mock_redis.hdel = AsyncMock(side_effect=acknowledge)
+        mock_redis.eval = AsyncMock(side_effect=acknowledge)
 
         with patch("meeting_api.collector.db_writer.BACKGROUND_TASK_INTERVAL", 0):
             with patch(
@@ -241,7 +243,16 @@ class TestProcessRedisToPostgres:
                     await task
 
         mock_db.commit.assert_awaited()
-        mock_redis.hdel.assert_any_await("meeting:1:segments", "seg-live")
+        script, key_count, source_key, field, snapshot = (
+            mock_redis.eval.await_args.args
+        )
+        assert key_count == 1
+        assert source_key == "meeting:1:segments"
+        assert field == "seg-live"
+        assert snapshot == serialized
+        assert 'redis.call("HGET", KEYS[1], field) == snapshot' in script
+        assert 'redis.call("HDEL", KEYS[1], field)' in script
+        mock_redis.hdel.assert_not_awaited()
         mock_redis.pipeline.assert_not_called()
 
     async def test_deferred_wins_and_exact_live_payload_moves_to_quarantine(
@@ -270,16 +281,12 @@ class TestProcessRedisToPostgres:
         mock_redis.smembers = AsyncMock(return_value={"1"})
         mock_redis.hgetall = AsyncMock(return_value={"seg-late": serialized})
         moved = asyncio.Event()
-        pipeline = MagicMock()
-        pipeline.hset = MagicMock()
-        pipeline.sadd = MagicMock()
-        pipeline.hdel = MagicMock()
 
-        async def execute_move():
+        async def execute_move(*_args):
             moved.set()
+            return 1
 
-        pipeline.execute = AsyncMock(side_effect=execute_move)
-        mock_redis.pipeline = MagicMock(return_value=pipeline)
+        mock_redis.eval = AsyncMock(side_effect=execute_move)
 
         with patch("meeting_api.collector.db_writer.BACKGROUND_TASK_INTERVAL", 0):
             with patch(
@@ -303,18 +310,28 @@ class TestProcessRedisToPostgres:
                     await task
 
         mock_db.commit.assert_awaited()
-        mock_redis.pipeline.assert_called_with(transaction=True)
-        pipeline.hset.assert_called_with(
+        args = mock_redis.eval.await_args.args
+        script = args[0]
+        assert args[1:6] == (
+            3,
+            "meeting:1:segments",
             "meeting:1:deferred-live-quarantine",
-            mapping={"seg-late": serialized},
+            DEFERRED_LIVE_QUARANTINE_INDEX,
+            "1",
         )
-        pipeline.sadd.assert_called_with(DEFERRED_LIVE_QUARANTINE_INDEX, "1")
-        pipeline.hdel.assert_called_with("meeting:1:segments", "seg-late")
-        pipeline.execute.assert_awaited_once()
+        assert args[6:] == ("seg-late", serialized)
+        assert 'redis.call("HGET", KEYS[1], field) == snapshot' in script
+        assert 'redis.call("HSET", KEYS[2], field, snapshot)' in script
+        assert 'redis.call("HDEL", KEYS[1], field)' in script
+        assert 'redis.call("SADD", KEYS[3], ARGV[1])' in script
+        mock_redis.pipeline.assert_not_called()
         mock_redis.hdel.assert_not_awaited()
 
-    async def test_empty_text_segment_deleted_not_stored(self, mock_redis):
-        from meeting_api.collector.db_writer import process_redis_to_postgres
+    async def test_empty_text_segment_quarantined_not_discarded(self, mock_redis):
+        from meeting_api.collector.db_writer import (
+            COLLECTOR_INVALID_QUARANTINE_INDEX,
+            process_redis_to_postgres,
+        )
         import asyncio
 
         old_time = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat()
@@ -324,7 +341,15 @@ class TestProcessRedisToPostgres:
             "session_uid": "sess-1", "speaker": "Alice", "segment_id": "seg-empty"
         }
         mock_redis.smembers = AsyncMock(return_value={"1"})
-        mock_redis.hgetall = AsyncMock(return_value={"seg-empty": json.dumps(segment_data)})
+        serialized = json.dumps(segment_data)
+        mock_redis.hgetall = AsyncMock(return_value={"seg-empty": serialized})
+        quarantined = asyncio.Event()
+
+        async def preserve(*_args):
+            quarantined.set()
+            return 1
+
+        mock_redis.eval = AsyncMock(side_effect=preserve)
 
         with patch("meeting_api.collector.db_writer.BACKGROUND_TASK_INTERVAL", 0):
             with patch("meeting_api.collector.db_writer.IMMUTABILITY_THRESHOLD", 30):
@@ -336,21 +361,37 @@ class TestProcessRedisToPostgres:
                     mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
 
                     task = asyncio.create_task(process_redis_to_postgres(mock_redis))
-                    await asyncio.sleep(0.15)
+                    await asyncio.wait_for(quarantined.wait(), timeout=1)
                     task.cancel()
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
+                    await task
 
         mock_db.commit.assert_not_called()
+        args = mock_redis.eval.await_args.args
+        assert args[2:6] == (
+            "meeting:1:segments",
+            "meeting:1:collector-invalid-quarantine",
+            COLLECTOR_INVALID_QUARANTINE_INDEX,
+            "1",
+        )
+        assert args[6:] == ("seg-empty", serialized)
+        mock_redis.hdel.assert_not_awaited()
 
-    async def test_malformed_segment_json_handled(self, mock_redis):
-        from meeting_api.collector.db_writer import process_redis_to_postgres
+    async def test_malformed_segment_json_is_preserved_in_quarantine(self, mock_redis):
+        from meeting_api.collector.db_writer import (
+            COLLECTOR_INVALID_QUARANTINE_INDEX,
+            process_redis_to_postgres,
+        )
         import asyncio
 
         mock_redis.smembers = AsyncMock(return_value={"1"})
         mock_redis.hgetall = AsyncMock(return_value={"bad-seg": "not{valid json"})
+        quarantined = asyncio.Event()
+
+        async def preserve(*_args):
+            quarantined.set()
+            return 1
+
+        mock_redis.eval = AsyncMock(side_effect=preserve)
 
         with patch("meeting_api.collector.db_writer.BACKGROUND_TASK_INTERVAL", 0):
             with patch("meeting_api.collector.db_writer.async_session_local") as mock_session_ctx:
@@ -360,12 +401,19 @@ class TestProcessRedisToPostgres:
                 mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
 
                 task = asyncio.create_task(process_redis_to_postgres(mock_redis))
-                await asyncio.sleep(0.15)
+                await asyncio.wait_for(quarantined.wait(), timeout=1)
                 task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+                await task
+
+        args = mock_redis.eval.await_args.args
+        assert args[2:6] == (
+            "meeting:1:segments",
+            "meeting:1:collector-invalid-quarantine",
+            COLLECTOR_INVALID_QUARANTINE_INDEX,
+            "1",
+        )
+        assert args[6:] == ("bad-seg", "not{valid json")
+        mock_redis.hdel.assert_not_awaited()
 
     async def test_inverted_timestamps_corrected(self, mock_redis):
         from meeting_api.collector.db_writer import create_transcription_object

@@ -219,6 +219,14 @@ def _state_result(
     )
 
 
+def _succeeded_outcome(state: dict[str, Any]) -> str:
+    return (
+        "existing_transcript"
+        if state.get("outcome") == "skipped_existing_transcript"
+        else "already_succeeded"
+    )
+
+
 async def _transcript_count(db: AsyncSession, meeting_id: int) -> int:
     value = (
         await db.execute(
@@ -250,7 +258,9 @@ async def _ensure_pending(
 
             state = _state_for(meeting)
             if state.get("status") == STATUS_SUCCEEDED:
-                return _state_result(meeting_id, state, outcome="already_succeeded")
+                return _state_result(
+                    meeting_id, state, outcome=_succeeded_outcome(state)
+                )
 
             existing_count = await _transcript_count(db, meeting_id)
             if existing_count > 0:
@@ -373,7 +383,9 @@ async def _claim_pending(
                     detail_code="not_enqueued",
                 )
             if state.get("status") == STATUS_SUCCEEDED:
-                return _state_result(meeting_id, state, outcome="already_succeeded")
+                return _state_result(
+                    meeting_id, state, outcome=_succeeded_outcome(state)
+                )
 
             existing_count = await _transcript_count(db, meeting_id)
             if existing_count > 0:
@@ -500,7 +512,7 @@ async def _record_failure(
             state = _state_for(meeting)
             if state.get("status") == STATUS_SUCCEEDED:
                 return _state_result(
-                    claim.meeting_id, state, outcome="already_succeeded"
+                    claim.meeting_id, state, outcome=_succeeded_outcome(state)
                 )
             if (
                 state.get("status") != STATUS_RUNNING
@@ -815,10 +827,10 @@ def _prepare_segments(
     recording_storage_path: str,
 ) -> PreparedBatch:
     if not isinstance(response_payload, dict):
-        raise DeferredTranscriptionError("invalid_asr_response", retryable=False)
+        raise DeferredTranscriptionError("invalid_asr_response", retryable=True)
     raw_segments = response_payload.get("segments")
     if not isinstance(raw_segments, list):
-        raise DeferredTranscriptionError("invalid_asr_response", retryable=False)
+        raise DeferredTranscriptionError("invalid_asr_response", retryable=True)
     if not raw_segments:
         raise DeferredTranscriptionError("asr_zero_segments", retryable=True)
 
@@ -826,15 +838,15 @@ def _prepare_segments(
         response_payload.get("language") or requested_language or "unknown"
     )
     if not isinstance(detected_language, str):
-        raise DeferredTranscriptionError("invalid_asr_response", retryable=False)
+        raise DeferredTranscriptionError("invalid_asr_response", retryable=True)
     detected_language = detected_language.strip() or "unknown"
     if len(detected_language) > 10:
-        raise DeferredTranscriptionError("invalid_asr_response", retryable=False)
+        raise DeferredTranscriptionError("invalid_asr_response", retryable=True)
 
     validated: list[dict[str, Any]] = []
     for raw in raw_segments:
         if not isinstance(raw, dict):
-            raise DeferredTranscriptionError("invalid_asr_segment", retryable=False)
+            raise DeferredTranscriptionError("invalid_asr_segment", retryable=True)
         start_raw = raw.get("start")
         end_raw = raw.get("end")
         if (
@@ -843,13 +855,13 @@ def _prepare_segments(
             or not isinstance(start_raw, (int, float, str))
             or not isinstance(end_raw, (int, float, str))
         ):
-            raise DeferredTranscriptionError("invalid_asr_segment", retryable=False)
+            raise DeferredTranscriptionError("invalid_asr_segment", retryable=True)
         try:
             start = float(start_raw)
             end = float(end_raw)
         except (TypeError, ValueError, OverflowError) as exc:
             raise DeferredTranscriptionError(
-                "invalid_asr_segment", retryable=False
+                "invalid_asr_segment", retryable=True
             ) from exc
         text_value = raw.get("text")
         if (
@@ -860,7 +872,7 @@ def _prepare_segments(
             or not isinstance(text_value, str)
             or not text_value.strip()
         ):
-            raise DeferredTranscriptionError("invalid_asr_segment", retryable=False)
+            raise DeferredTranscriptionError("invalid_asr_segment", retryable=True)
         speaker_value = raw.get("speaker")
         speaker = (
             str(speaker_value).strip()[:255]
@@ -957,7 +969,7 @@ async def _request_asr(
         return response.json()
     except (ValueError, json.JSONDecodeError) as exc:
         raise DeferredTranscriptionError(
-            "invalid_asr_response", retryable=False
+            "invalid_asr_response", retryable=True
         ) from exc
 
 
@@ -1065,7 +1077,7 @@ async def _persist_success(
             state = _state_for(meeting)
             if state.get("status") == STATUS_SUCCEEDED:
                 return _state_result(
-                    claim.meeting_id, state, outcome="already_succeeded"
+                    claim.meeting_id, state, outcome=_succeeded_outcome(state)
                 )
             if (
                 state.get("status") != STATUS_RUNNING

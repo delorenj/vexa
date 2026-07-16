@@ -59,6 +59,8 @@ class FakeRunner:
         self.storage_always_fails = False
         self.collector_calls = 0
         self.collector_outcome = "ok"
+        self.recovery_state_calls = 0
+        self.recovery_state_outcome = "ok"
         self.inputs = []
         self.commands = []
 
@@ -135,6 +137,20 @@ class FakeRunner:
                     return self._fail()
                 return self._ok("collector-canary-ok\n")
 
+            if input_text and "recovery-health-ok" in input_text:
+                self.recovery_state_calls += 1
+                if self.recovery_state_outcome == "boundary_failure":
+                    raise health.CommandBoundaryError
+                if self.recovery_state_outcome == "backlog":
+                    return health.CommandResult(
+                        1,
+                        "recovery-health-error:RuntimeError\n",
+                        "",
+                    )
+                if self.recovery_state_outcome == "malformed":
+                    return self._ok("unexpected-output\n")
+                return self._ok("recovery-health-ok\n")
+
             self.storage_calls += 1
             topology_ok = (
                 self.states.get("minio-c", {}).get("Status") == "running"
@@ -207,6 +223,7 @@ class OutputHealthTests(unittest.TestCase):
         self.assertEqual(self.run_health(runner, asr), 0)
         self.assertEqual(asr.calls, 1)
         self.assertEqual(runner.collector_calls, 1)
+        self.assertEqual(runner.recovery_state_calls, 1)
         self.assertEqual(runner.storage_calls, 1)
         self.assertEqual(runner.recovery_calls, 0)
         self.assertEqual(runner.compose_calls, 0)
@@ -237,6 +254,24 @@ class OutputHealthTests(unittest.TestCase):
 
         self.assertEqual(self.run_health(runner, FakeAsrProbe([True])), 1)
         self.assertEqual(runner.collector_calls, 1)
+
+    def test_recovery_backlog_is_hard_failure_without_mutating_repair(self):
+        runner = FakeRunner()
+        runner.recovery_state_outcome = "backlog"
+
+        self.assertEqual(self.run_health(runner, FakeAsrProbe([True])), 1)
+        self.assertEqual(runner.recovery_state_calls, 1)
+        self.assertEqual(runner.recovery_calls, 0)
+        self.assertEqual(runner.compose_calls, 0)
+        self.assertEqual(runner.disconnect_calls, 0)
+        self.assertEqual(runner.connect_calls, 0)
+
+    def test_recovery_probe_requires_exact_success_marker(self):
+        runner = FakeRunner()
+        runner.recovery_state_outcome = "malformed"
+
+        self.assertEqual(self.run_health(runner, FakeAsrProbe([True])), 1)
+        self.assertEqual(runner.recovery_state_calls, 1)
 
     def test_storage_starts_stopped_meeting_api_before_collector_probe(self):
         runner = FakeRunner()
@@ -285,6 +320,16 @@ class OutputHealthTests(unittest.TestCase):
         self.assertNotIn("redis://", " ".join(exec_command))
         self.assertNotIn("token", " ".join(exec_command).casefold())
         compile(program, "<collector-canary>", "exec")
+
+        recovery_program = next(
+            value for value in runner.inputs if "recovery-health-ok" in value
+        )
+        self.assertIn("DEFERRED_LIVE_QUARANTINE_INDEX", recovery_program)
+        self.assertIn("COLLECTOR_INVALID_QUARANTINE_INDEX", recovery_program)
+        self.assertIn("deferred_transcription_health", recovery_program)
+        self.assertIn("get_recording_spool", recovery_program)
+        self.assertNotIn("do-not-expose-secret", recovery_program)
+        compile(recovery_program, "<recovery-health>", "exec")
 
     def test_stopped_workers_trigger_one_recovery_and_canary_retry(self):
         runner = FakeRunner()

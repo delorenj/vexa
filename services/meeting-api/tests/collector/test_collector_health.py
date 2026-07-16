@@ -9,6 +9,10 @@ from meeting_api.collector.config import (
     PENDING_HEALTH_SCAN_LIMIT,
     PENDING_MSG_TIMEOUT_MS,
 )
+from meeting_api.collector.db_writer import (
+    COLLECTOR_INVALID_QUARANTINE_INDEX,
+    DEFERRED_LIVE_QUARANTINE_INDEX,
+)
 from meeting_api.main import app, health_collector
 
 EXPECTED_KEYS = {
@@ -17,6 +21,8 @@ EXPECTED_KEYS = {
     "oldest_pending_idle_ms",
     "consumer_count",
     "max_consumer_idle_ms",
+    "deferred_live_quarantine_meetings",
+    "collector_invalid_quarantine_meetings",
     "stale_threshold_ms",
 }
 
@@ -41,7 +47,14 @@ def response_payload(response):
     return json.loads(response.body.decode("utf-8"))
 
 
-def fake_redis(*, lag=0, pending=None, consumer_idle=0):
+def fake_redis(
+    *,
+    lag=0,
+    pending=None,
+    consumer_idle=0,
+    deferred_quarantine=0,
+    invalid_quarantine=0,
+):
     pending = [] if pending is None else pending
     redis_c = AsyncMock()
     redis_c.xinfo_groups.return_value = [
@@ -51,6 +64,15 @@ def fake_redis(*, lag=0, pending=None, consumer_idle=0):
     redis_c.xinfo_consumers.return_value = [
         {"name": "collector-main", "idle": consumer_idle}
     ]
+
+    async def quarantine_count(key):
+        if key == DEFERRED_LIVE_QUARANTINE_INDEX:
+            return deferred_quarantine
+        if key == COLLECTOR_INVALID_QUARANTINE_INDEX:
+            return invalid_quarantine
+        raise AssertionError(f"unexpected quarantine index: {key}")
+
+    redis_c.scard.side_effect = quarantine_count
     return redis_c
 
 
@@ -80,6 +102,8 @@ async def test_stale_pel_returns_503_even_when_lag_is_zero(set_health_redis):
         "oldest_pending_idle_ms": PENDING_MSG_TIMEOUT_MS + 1,
         "consumer_count": 1,
         "max_consumer_idle_ms": 123,
+        "deferred_live_quarantine_meetings": 0,
+        "collector_invalid_quarantine_meetings": 0,
         "stale_threshold_ms": PENDING_MSG_TIMEOUT_MS,
     }
     assert "sensitive-stream-id" not in response.body.decode("utf-8")
@@ -118,6 +142,34 @@ async def test_fresh_pending_entries_return_200(set_health_redis):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deferred_quarantine", "invalid_quarantine", "expected_field"),
+    [
+        (1, 0, "deferred_live_quarantine_meetings"),
+        (0, 1, "collector_invalid_quarantine_meetings"),
+    ],
+)
+async def test_any_transcript_quarantine_returns_actionable_503(
+    set_health_redis,
+    deferred_quarantine,
+    invalid_quarantine,
+    expected_field,
+):
+    redis_c = fake_redis(
+        deferred_quarantine=deferred_quarantine,
+        invalid_quarantine=invalid_quarantine,
+    )
+    set_health_redis(redis_c)
+
+    response = await health_collector()
+    payload = response_payload(response)
+
+    assert response.status_code == 503
+    assert payload[expected_field] == 1
+    assert set(payload) == EXPECTED_KEYS
+
+
+@pytest.mark.asyncio
 async def test_redis_inspection_error_is_safe_503_with_stable_shape(set_health_redis):
     redis_c = AsyncMock()
     redis_c.xinfo_groups.side_effect = RuntimeError("must not escape")
@@ -149,6 +201,7 @@ async def test_excessive_pending_backlog_fails_closed_without_unbounded_scan(
     redis_c.xinfo_consumers.return_value = [
         {"name": "collector-main", "idle": 100}
     ]
+    redis_c.scard.return_value = 0
     set_health_redis(redis_c)
 
     response = await health_collector()

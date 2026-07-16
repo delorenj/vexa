@@ -204,6 +204,16 @@ def response_factory(status_code: int, payload: dict[str, Any]):
     return factory
 
 
+def raw_response_factory(status_code: int, payload: bytes):
+    def handler(request: httpx.Request):
+        return httpx.Response(status_code, content=payload, request=request)
+
+    def factory():
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    return factory
+
+
 def asr_payload():
     return {
         "language": "en",
@@ -293,10 +303,10 @@ async def test_existing_transcript_is_skipped_without_touching_media(monkeypatch
 
     repeated = await deferred.request_deferred_transcription(
         TEST_MEETING_ID,
-        trigger="sweep",
+        trigger="manual",
         session_factory=store,
     )
-    assert repeated.outcome == "already_succeeded"
+    assert repeated.outcome == "existing_transcript"
     assert store.transcripts == [existing]
 
 
@@ -434,6 +444,37 @@ async def test_http_200_zero_segments_is_retryable_failure(monkeypatch):
     assert meeting.data[deferred.STATE_KEY]["status"] != "succeeded"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "client_factory",
+    [
+        raw_response_factory(200, b"not-json"),
+        response_factory(200, {"language": "en", "segments": "malformed"}),
+    ],
+)
+async def test_malformed_http_200_asr_response_uses_bounded_retry(
+    monkeypatch, client_factory
+):
+    meeting = completed_meeting()
+    store = MemoryDatabase(meeting)
+    storage = ReadOnlyStorage(b"RIFF\x00\x00\x00\x00WAVE")
+    monkeypatch.setattr(deferred, "get_recording_spool", lambda: NoPendingSpool())
+
+    result = await deferred.request_deferred_transcription(
+        TEST_MEETING_ID,
+        trigger="post_meeting",
+        session_factory=store,
+        storage_factory=lambda _backend: storage,
+        client_factory=client_factory,
+        finalize_master=no_op_finalizer,
+    )
+
+    assert result.status == deferred.STATUS_RETRYABLE
+    assert result.detail_code == "invalid_asr_response"
+    assert result.next_attempt_at
+    assert store.transcripts == []
+
+
 def prepared_batch() -> deferred.PreparedBatch:
     payload = asr_payload()
     return deferred._prepare_segments(
@@ -531,6 +572,7 @@ def test_segment_ids_are_deterministic_and_batch_validation_is_all_or_nothing():
             recording_storage_path="recordings/5/1/sess/audio/master.wav",
         )
     assert exc.value.code == "invalid_asr_segment"
+    assert exc.value.retryable is True
 
 
 @pytest.mark.asyncio
@@ -615,6 +657,27 @@ async def test_manual_endpoint_returns_202_for_durable_retry(client):
     assert response.status_code == 202
     assert response.headers["Retry-After"] == "1"
     assert response.json()["status"] == "retryable"
+
+
+@pytest.mark.asyncio
+async def test_repeated_manual_existing_transcript_remains_conflict(client):
+    repeated_result = deferred.DeferredTranscriptionResult(
+        meeting_id=TEST_MEETING_ID,
+        status="succeeded",
+        outcome="existing_transcript",
+        segment_count=0,
+        attempts=0,
+    )
+    with patch(
+        "meeting_api.meetings.request_deferred_transcription",
+        new_callable=AsyncMock,
+        return_value=repeated_result,
+    ):
+        first = await client.post(f"/meetings/{TEST_MEETING_ID}/transcribe")
+        second = await client.post(f"/meetings/{TEST_MEETING_ID}/transcribe")
+
+    assert first.status_code == 409
+    assert second.status_code == 409
 
 
 @pytest.mark.asyncio
