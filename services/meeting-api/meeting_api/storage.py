@@ -23,6 +23,21 @@ class StorageClient(ABC):
         ...
 
     @abstractmethod
+    def upload_file_if_absent(
+        self,
+        path: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> bool:
+        """Create an object without replacing an existing one.
+
+        Returns ``True`` when this call created the object and ``False`` when
+        the path already existed. Recording replay uses this primitive to make
+        duplicate delivery safe without ever overwriting user media.
+        """
+        ...
+
+    @abstractmethod
     def download_file(self, path: str) -> bytes:
         """Download file from storage. Returns file content as bytes."""
         ...
@@ -99,6 +114,7 @@ class MinIOStorageClient(StorageClient):
         # helm with ClusterIP-only MinIO, browsers got DNS-unresolvable URLs
         # and audio playback hung at "Preparing audio...".
         public_endpoint_raw = (os.environ.get("MINIO_PUBLIC_ENDPOINT") or "").strip() or self.endpoint
+        public_endpoint_url: Optional[str]
         if public_endpoint_raw:
             public_endpoint_url = public_endpoint_raw if "://" in public_endpoint_raw else f"{protocol}://{public_endpoint_raw}"
         else:
@@ -144,6 +160,35 @@ class MinIOStorageClient(StorageClient):
         logger.info(f"Uploaded {len(data)} bytes to {self.bucket}/{path}")
         return path
 
+    def upload_file_if_absent(
+        self,
+        path: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> bool:
+        from botocore.exceptions import ClientError
+
+        try:
+            self.client.put_object(
+                Bucket=self.bucket,
+                Key=path,
+                Body=data,
+                ContentType=content_type,
+                IfNoneMatch="*",
+            )
+        except ClientError as exc:
+            response = getattr(exc, "response", {}) or {}
+            error = response.get("Error", {}) or {}
+            status = (response.get("ResponseMetadata", {}) or {}).get("HTTPStatusCode")
+            if status == 412 or error.get("Code") in {
+                "PreconditionFailed",
+                "ConditionalRequestConflict",
+            }:
+                return False
+            raise
+        logger.info(f"Created {len(data)} bytes at {self.bucket}/{path}")
+        return True
+
     def download_file(self, path: str) -> bytes:
         response = self.client.get_object(Bucket=self.bucket, Key=path)
         data = response["Body"].read()
@@ -176,7 +221,7 @@ class MinIOStorageClient(StorageClient):
         # Paginate so we don't truncate at 1000 (S3 default page size).
         # Sorted ascending so callers can rely on chunk_seq lexicographic
         # ordering (zero-padded 6-digit seq numbers sort correctly).
-        keys = []
+        keys: list[str] = []
         paginator = self.client.get_paginator("list_objects_v2")
         for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
             for obj in page.get("Contents", []):
@@ -218,6 +263,43 @@ class LocalStorageClient(StorageClient):
         logger.info(f"Stored {len(data)} bytes to {full_path}")
         return self._normalize_path(path)
 
+    def upload_file_if_absent(
+        self,
+        path: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> bool:
+        full_path = self._full_path(path, create_dirs=True)
+        try:
+            fd = os.open(full_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return False
+
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                if self.fsync_enabled:
+                    os.fsync(f.fileno())
+            if self.fsync_enabled:
+                dir_fd = os.open(os.path.dirname(full_path), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+        except Exception:
+            # A failed create may leave a partial file. It was created by this
+            # call (never pre-existing user media), so remove only that partial
+            # object and leave every pre-existing path untouched.
+            try:
+                os.unlink(full_path)
+            except FileNotFoundError:
+                pass
+            raise
+
+        logger.info(f"Created {len(data)} bytes at {full_path}")
+        return True
+
     def download_file(self, path: str) -> bytes:
         full_path = self._full_path(path)
         with open(full_path, "rb") as f:
@@ -242,7 +324,7 @@ class LocalStorageClient(StorageClient):
         # interchangeably with MinIO keys.
         normalized_prefix = self._normalize_path(prefix) if prefix else ""
         full_prefix = os.path.join(self.base_dir, normalized_prefix) if normalized_prefix else self.base_dir
-        keys = []
+        keys: list[str] = []
         if not os.path.isdir(full_prefix):
             return keys
         for root, _dirs, files in os.walk(full_prefix):

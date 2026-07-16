@@ -46,21 +46,16 @@ from __future__ import annotations
 import asyncio
 import ast
 import inspect
-from io import BytesIO
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from meeting_api import recordings as recordings_module
 from meeting_api.models import Meeting, MeetingSession
-from meeting_api.schemas import MeetingStatus
 
 from .conftest import (
     MockResult as _BaseMockResult,
-    TEST_MEETING_ID,
     TEST_SESSION_UID,
-    TEST_USER_ID,
     make_meeting,
     make_session,
 )
@@ -105,43 +100,15 @@ def test_lock_acquired_before_snapshot_in_source():
     meeting_data branch (the pre-lock snapshot at ~line 181 is a
     storage_path helper only — not a JSONB write source).
     """
-    src = inspect.getsource(recordings_module.internal_upload_recording)
+    src = inspect.getsource(recordings_module._materialize_meeting_data_chunk)
     tree = ast.parse(src)
 
-    # Find the `if use_meeting_data:` branch that owns the JSONB write.
-    # We want the LAST one (the JSONB-write block), since the function
-    # also has a `if use_meeting_data:` near the top for storage_path
-    # derivation that's structurally distinct.
-    target_if_node = None
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.If)
-            and isinstance(node.test, ast.Name)
-            and node.test.id == "use_meeting_data"
-            # The JSONB-write branch contains a `with_for_update` call;
-            # the storage_path branch does not.
-            and any(
-                "with_for_update" in ast.dump(child)
-                for child in ast.walk(node)
-            )
-        ):
-            target_if_node = node
-            break
-
-    assert target_if_node is not None, (
-        "could not locate the `if use_meeting_data:` block that contains "
-        "the with_for_update() call. The function shape has changed; "
-        "review services/meeting-api/meeting_api/recordings.py and update "
-        "this test."
-    )
-
     # Walk the body in source order. Find the first `with_for_update`
-    # node and the first `meeting.data` access node. Lock must come
-    # first.
+    # node and the first locked_meeting.data access node. Lock must come first.
     first_lock_lineno: int | None = None
     first_data_access_lineno: int | None = None
 
-    for child in ast.walk(target_if_node):
+    for child in ast.walk(tree):
         # Find with_for_update() method calls
         if (
             first_lock_lineno is None
@@ -150,30 +117,29 @@ def test_lock_acquired_before_snapshot_in_source():
             and child.func.attr == "with_for_update"
         ):
             first_lock_lineno = child.lineno
-        # Find meeting.data attribute reads (ast.Attribute on Name=meeting)
-        # We're looking for the MeetingDataDict re-derivation: dict(meeting.data or {})
+        # Find the post-lock JSONB snapshot: dict(locked_meeting.data or {}).
         if (
             first_data_access_lineno is None
             and isinstance(child, ast.Attribute)
             and child.attr == "data"
             and isinstance(child.value, ast.Name)
-            and child.value.id == "meeting"
+            and child.value.id == "locked_meeting"
         ):
             first_data_access_lineno = child.lineno
 
     assert first_lock_lineno is not None, (
-        "no with_for_update() call found inside the meeting_data branch — "
+        "no with_for_update() call found in the meeting_data materializer — "
         "Pack E.1.a v2 contract violated."
     )
     assert first_data_access_lineno is not None, (
-        "no meeting.data access found inside the meeting_data branch — "
+        "no locked_meeting.data access found in the meeting_data materializer — "
         "function shape unexpected; review test."
     )
     assert first_lock_lineno < first_data_access_lineno, (
         f"REGRESSION (Pack E.1.a v2): SELECT FOR UPDATE at line "
         f"{first_lock_lineno} must come BEFORE meeting.data access at "
-        f"line {first_data_access_lineno} inside the meeting_data write "
-        f"branch. The current shape has the lock AFTER the snapshot, "
+        f"line {first_data_access_lineno} in the meeting_data materializer. "
+        f"The current shape has the lock AFTER the snapshot, "
         f"reintroducing the race [PLATFORM] flagged in #272 "
         f"(issuecomment-4327366063)."
     )

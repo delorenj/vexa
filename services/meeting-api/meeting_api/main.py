@@ -30,7 +30,12 @@ from .security_headers import SecurityHeadersMiddleware
 from .meetings import router as meetings_router, set_redis
 from .callbacks import router as callbacks_router
 from .voice_agent import router as voice_agent_router
-from .recordings import router as recordings_router
+from .recordings import (
+    get_recording_spool,
+    router as recordings_router,
+    start_recording_spool_replay,
+    stop_recording_spool_replay,
+)
 
 # Collector imports
 from .collector.config import (
@@ -175,6 +180,16 @@ async def health():
     See `/readyz` (Pack C.4) for readiness; see `/health/collector` (Pack C.3)
     for consumer-stall liveness."""
     return {"status": "ok"}
+
+
+@app.get("/health/recording-spool")
+async def health_recording_spool():
+    """Recording durability backlog and terminal-failure health."""
+    payload = get_recording_spool().health()
+    return JSONResponse(
+        status_code=200 if payload["status"] == "ok" else 503,
+        content=payload,
+    )
 
 
 @app.get("/readyz")
@@ -330,6 +345,9 @@ async def startup():
     await init_db()
     logger.info("Database initialized")
 
+    start_recording_spool_replay()
+    logger.info("Recording spool startup/periodic replay task started")
+
     # Redis — v0.10.5 Pack C.1 hardened timeouts + Pack C.4 bounded retry then raise
     # (#267 + #267 startup variant).
     #
@@ -473,6 +491,7 @@ async def startup():
 async def shutdown():
     logger.info("Shutting down Meeting API...")
 
+    await stop_recording_spool_replay()
     await stop_retry_worker()
 
     # Cancel collector background tasks

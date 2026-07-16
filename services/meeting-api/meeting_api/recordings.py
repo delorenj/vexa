@@ -11,15 +11,21 @@ import uuid as uuid_lib
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from sqlalchemy import and_, desc, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import attributes
 
-from .database import get_db
+from .database import async_session_local, get_db
 from .models import Meeting, MeetingSession, Recording, MediaFile
+from .recording_spool import (
+    RecordingChunk,
+    RecordingObjectConflict,
+    RecordingSpool,
+    ensure_recording_object,
+)
 from .schemas import (
     RecordingResponse,
     RecordingListResponse,
@@ -38,6 +44,9 @@ router = APIRouter()
 
 # --- Storage client (lazy init) ---
 _storage_client = None
+_recording_spool = None
+_spool_replay_task: Optional[asyncio.Task] = None
+_spool_replay_stop: Optional[asyncio.Event] = None
 
 
 def get_storage_client():
@@ -45,6 +54,13 @@ def get_storage_client():
     if _storage_client is None:
         _storage_client = create_storage_client()
     return _storage_client
+
+
+def get_recording_spool() -> RecordingSpool:
+    global _recording_spool
+    if _recording_spool is None:
+        _recording_spool = RecordingSpool()
+    return _recording_spool
 
 
 def _new_recording_numeric_id() -> int:
@@ -115,6 +131,602 @@ async def _find_meeting_data_recording(db: AsyncSession, user_id: int, recording
     return None, None
 
 
+def _chunk_history_value(chunk: RecordingChunk) -> dict[str, Any]:
+    return {
+        "receipt_ids": [chunk.receipt_id],
+        "accepted_at": chunk.accepted_at,
+        "meeting_id": chunk.meeting_id,
+        "user_id": chunk.user_id,
+        "recording_id": chunk.recording_id,
+        "session_uid": chunk.session_uid,
+        "media_type": chunk.media_type,
+        "media_format": chunk.media_format,
+        "duration_seconds": chunk.duration_seconds,
+        "sample_rate": chunk.sample_rate,
+        "is_final": chunk.is_final,
+        "chunk_seq": chunk.chunk_seq,
+        "storage_path": chunk.storage_path,
+        "storage_backend": chunk.storage_backend,
+        "content_type": chunk.content_type,
+        "file_size_bytes": chunk.file_size_bytes,
+        "payload_sha256": chunk.payload_sha256,
+        "request_metadata": dict(chunk.request_metadata),
+    }
+
+
+def _merge_chunk_history(
+    prior_history: Any,
+    chunk: RecordingChunk,
+) -> tuple[dict[str, Any], bool]:
+    """Return updated per-sequence history and whether bytes were duplicate."""
+    history = dict(prior_history) if isinstance(prior_history, dict) else {}
+    sequence_key = str(chunk.chunk_seq)
+    prior = history.get(sequence_key)
+    if isinstance(prior, dict):
+        if prior.get("payload_sha256") != chunk.payload_sha256:
+            raise RecordingObjectConflict(
+                "same recording session/media/chunk sequence has different bytes"
+            )
+        merged = dict(prior)
+        receipt_ids = list(merged.get("receipt_ids") or [])
+        if chunk.receipt_id not in receipt_ids:
+            receipt_ids.append(chunk.receipt_id)
+        merged["receipt_ids"] = receipt_ids
+        merged["is_final"] = bool(merged.get("is_final")) or chunk.is_final
+        history[sequence_key] = merged
+        return history, True
+    history[sequence_key] = _chunk_history_value(chunk)
+    return history, False
+
+
+def _receipt_in_history(history: Any, chunk: RecordingChunk) -> bool:
+    if not isinstance(history, dict):
+        return False
+    item = history.get(str(chunk.chunk_seq))
+    if not isinstance(item, dict):
+        return False
+    return (
+        item.get("payload_sha256") == chunk.payload_sha256
+        and chunk.receipt_id in (item.get("receipt_ids") or [])
+    )
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _recording_result(
+    chunk: RecordingChunk,
+    *,
+    recording_id: int,
+    status_value: str,
+    media_file_id: Optional[int],
+) -> dict[str, Any]:
+    return {
+        "recording_id": recording_id,
+        "media_file_id": media_file_id,
+        "storage_path": chunk.storage_path,
+        "status": status_value,
+        "chunk_seq": chunk.chunk_seq,
+    }
+
+
+async def _materialize_meeting_data_chunk(
+    db: AsyncSession,
+    chunk: RecordingChunk,
+) -> dict[str, Any]:
+    locked_meeting = (
+        await db.execute(
+            select(Meeting)
+            .where(Meeting.id == chunk.meeting_id)
+            .with_for_update()
+        )
+    ).scalar_one()
+    meeting_data = dict(locked_meeting.data or {})
+    recordings = list(meeting_data.get("recordings") or [])
+    existing_index: Optional[int] = None
+    existing_recording: Optional[dict[str, Any]] = None
+    for index, candidate in enumerate(recordings):
+        if (
+            isinstance(candidate, dict)
+            and candidate.get("session_uid") == chunk.session_uid
+            and candidate.get("source") == RecordingSource.BOT.value
+        ):
+            existing_index = index
+            existing_recording = candidate
+            break
+
+    if existing_recording is None:
+        recording = {
+            "id": chunk.recording_id,
+            "meeting_id": chunk.meeting_id,
+            "user_id": chunk.user_id,
+            "session_uid": chunk.session_uid,
+            "source": RecordingSource.BOT.value,
+            "status": (
+                RecordingStatus.COMPLETED.value
+                if chunk.is_final
+                else RecordingStatus.IN_PROGRESS.value
+            ),
+            "created_at": chunk.accepted_at,
+            "completed_at": chunk.accepted_at if chunk.is_final else None,
+            "media_files": [],
+        }
+        existing_index = len(recordings)
+        recordings.append(recording)
+        was_completed = False
+    else:
+        recording = dict(existing_recording)
+        was_completed = recording.get("status") == RecordingStatus.COMPLETED.value
+
+    prior_media_files = list(recording.get("media_files") or [])
+    prior_same_type = next(
+        (
+            item
+            for item in prior_media_files
+            if isinstance(item, dict) and item.get("type") == chunk.media_type
+        ),
+        None,
+    )
+    prior_same_type = dict(prior_same_type or {})
+    history, duplicate_bytes = _merge_chunk_history(
+        prior_same_type.get("ingested_chunks"),
+        chunk,
+    )
+
+    # Upgrade-safe retry recognition for rows written before receipt history
+    # existed. A retry of the same current path/seq/size is metadata-only.
+    legacy_duplicate = (
+        bool(prior_same_type)
+        and not prior_same_type.get("ingested_chunks")
+        and _safe_int(prior_same_type.get("chunk_seq"), -1) == chunk.chunk_seq
+        and prior_same_type.get("storage_path") == chunk.storage_path
+        and _safe_int(
+            prior_same_type.get("last_chunk_size_bytes")
+            or prior_same_type.get("file_size_bytes"),
+            -1,
+        )
+        == chunk.file_size_bytes
+    )
+    duplicate_bytes = duplicate_bytes or legacy_duplicate
+
+    prior_bytes = _safe_int(prior_same_type.get("file_size_bytes"), 0)
+    prior_chunk_count = _safe_int(
+        prior_same_type.get("chunk_count"),
+        1 if prior_same_type else 0,
+    )
+    prior_sequence = _safe_int(prior_same_type.get("chunk_seq"), -1)
+    advance_latest = not prior_same_type or chunk.chunk_seq >= prior_sequence
+    prior_storage_path = str(prior_same_type.get("storage_path") or "")
+    master_finalized = (
+        prior_storage_path.endswith("/audio/master.webm")
+        or prior_storage_path.endswith("/audio/master.wav")
+        or bool(prior_same_type.get("is_final"))
+    )
+
+    if duplicate_bytes:
+        cumulative_bytes = prior_bytes
+        cumulative_chunk_count = prior_chunk_count
+    else:
+        cumulative_bytes = prior_bytes + chunk.file_size_bytes
+        cumulative_chunk_count = prior_chunk_count + 1
+
+    latest_storage_path = (
+        prior_storage_path
+        if master_finalized or (prior_same_type and not advance_latest)
+        else chunk.storage_path
+    )
+    latest_format = (
+        prior_same_type.get("format")
+        if prior_same_type and not advance_latest
+        else chunk.media_format
+    )
+    latest_duration = (
+        prior_same_type.get("duration_seconds")
+        if prior_same_type and not advance_latest
+        else chunk.duration_seconds
+    )
+    latest_sequence = max(prior_sequence, chunk.chunk_seq)
+    latest_last_size = (
+        prior_same_type.get("last_chunk_size_bytes")
+        if prior_same_type and not advance_latest
+        else chunk.file_size_bytes
+    )
+    latest_metadata = dict(prior_same_type.get("metadata") or {})
+    if advance_latest:
+        if chunk.sample_rate is not None:
+            latest_metadata["sample_rate"] = chunk.sample_rate
+        latest_metadata["request_metadata"] = dict(chunk.request_metadata)
+
+    media_file = {
+        **prior_same_type,
+        "id": prior_same_type.get("id") or _new_recording_numeric_id(),
+        "type": chunk.media_type,
+        "format": latest_format,
+        "storage_path": latest_storage_path,
+        "storage_backend": chunk.storage_backend,
+        "file_size_bytes": cumulative_bytes,
+        "last_chunk_size_bytes": latest_last_size,
+        "chunk_count": cumulative_chunk_count,
+        "duration_seconds": latest_duration,
+        "chunk_seq": latest_sequence,
+        "first_chunk_at": prior_same_type.get("first_chunk_at") or chunk.accepted_at,
+        "metadata": latest_metadata,
+        "created_at": prior_same_type.get("created_at") or chunk.accepted_at,
+        "is_final": master_finalized or bool(prior_same_type.get("is_final")) or chunk.is_final,
+        "ingested_chunks": history,
+    }
+
+    recording["media_files"] = [
+        item
+        for item in prior_media_files
+        if not (isinstance(item, dict) and item.get("type") == chunk.media_type)
+    ] + [media_file]
+    transitioned_to_completed = chunk.is_final and not was_completed
+    if chunk.is_final:
+        recording["status"] = RecordingStatus.COMPLETED.value
+        recording["completed_at"] = recording.get("completed_at") or chunk.accepted_at
+    elif not was_completed:
+        recording["status"] = RecordingStatus.IN_PROGRESS.value
+
+    assert existing_index is not None
+    recordings[existing_index] = recording
+    meeting_data["recordings"] = recordings
+    locked_meeting.data = meeting_data
+    attributes.flag_modified(locked_meeting, "data")
+    await db.commit()
+
+    logger.info(
+        "[recording-ingest] meeting_id=%s recording_id=%s media_type=%s "
+        "chunk_seq=%s receipt=%s duplicate=%s is_final=%s",
+        chunk.meeting_id,
+        recording["id"],
+        chunk.media_type,
+        chunk.chunk_seq,
+        chunk.receipt_id[:12],
+        duplicate_bytes,
+        chunk.is_final,
+    )
+    if transitioned_to_completed:
+        asyncio.create_task(
+            send_event_webhook(
+                chunk.meeting_id,
+                "recording.completed",
+                {"recording": recording},
+            )
+        )
+    return _recording_result(
+        chunk,
+        recording_id=recording["id"],
+        status_value=recording["status"],
+        media_file_id=media_file["id"] if chunk.is_final else None,
+    )
+
+
+async def _materialize_db_chunk(
+    db: AsyncSession,
+    chunk: RecordingChunk,
+) -> dict[str, Any]:
+    recording = (
+        await db.execute(
+            select(Recording)
+            .where(
+                Recording.meeting_id == chunk.meeting_id,
+                Recording.session_uid == chunk.session_uid,
+                Recording.source == "bot",
+            )
+            .with_for_update()
+        )
+    ).scalars().first()
+    if recording is None:
+        recording = Recording(
+            id=chunk.recording_id,
+            meeting_id=chunk.meeting_id,
+            user_id=chunk.user_id,
+            session_uid=chunk.session_uid,
+            source="bot",
+            status="uploading",
+        )
+        db.add(recording)
+        await db.flush()
+
+    media_file = (
+        await db.execute(
+            select(MediaFile)
+            .where(
+                MediaFile.recording_id == recording.id,
+                MediaFile.type == chunk.media_type,
+            )
+            .with_for_update()
+        )
+    ).scalars().first()
+    was_completed = recording.status == "completed"
+    prior_metadata = dict(media_file.extra_metadata or {}) if media_file else {}
+    history, duplicate_bytes = _merge_chunk_history(
+        prior_metadata.get("ingested_chunks"),
+        chunk,
+    )
+    if media_file and not prior_metadata.get("ingested_chunks"):
+        duplicate_bytes = duplicate_bytes or (
+            _safe_int(prior_metadata.get("chunk_seq"), -1) == chunk.chunk_seq
+            and media_file.storage_path == chunk.storage_path
+            and _safe_int(media_file.file_size_bytes, -1) == chunk.file_size_bytes
+        )
+
+    if media_file is None:
+        media_file = MediaFile(
+            recording_id=recording.id,
+            type=chunk.media_type,
+            format=chunk.media_format,
+            storage_path=chunk.storage_path,
+            storage_backend=chunk.storage_backend,
+            file_size_bytes=0,
+            duration_seconds=chunk.duration_seconds,
+            extra_metadata={},
+        )
+        db.add(media_file)
+
+    prior_sequence = _safe_int(prior_metadata.get("chunk_seq"), -1)
+    advance_latest = chunk.chunk_seq >= prior_sequence
+    if not duplicate_bytes:
+        media_file.file_size_bytes = _safe_int(media_file.file_size_bytes, 0) + chunk.file_size_bytes
+        prior_metadata["chunk_count"] = _safe_int(prior_metadata.get("chunk_count"), 0) + 1
+    if advance_latest and not bool(prior_metadata.get("is_final")):
+        media_file.format = chunk.media_format
+        media_file.storage_path = chunk.storage_path
+        media_file.storage_backend = chunk.storage_backend
+        media_file.duration_seconds = chunk.duration_seconds
+        prior_metadata["chunk_seq"] = chunk.chunk_seq
+        prior_metadata["last_chunk_size_bytes"] = chunk.file_size_bytes
+        prior_metadata["sample_rate"] = chunk.sample_rate
+        prior_metadata["request_metadata"] = dict(chunk.request_metadata)
+    prior_metadata["is_final"] = bool(prior_metadata.get("is_final")) or chunk.is_final
+    prior_metadata["ingested_chunks"] = history
+    media_file.extra_metadata = prior_metadata
+
+    if chunk.is_final:
+        recording.status = "completed"
+        recording.completed_at = recording.completed_at or datetime.utcnow()
+    elif not was_completed:
+        recording.status = "uploading"
+    await db.commit()
+    await db.refresh(recording)
+    await db.refresh(media_file)
+
+    if chunk.is_final and not was_completed:
+        asyncio.create_task(
+            send_event_webhook(
+                chunk.meeting_id,
+                "recording.completed",
+                {
+                    "recording": {
+                        "id": recording.id,
+                        "meeting_id": recording.meeting_id,
+                        "session_uid": chunk.session_uid,
+                        "status": recording.status,
+                        "media_file_id": media_file.id,
+                        "file_size_bytes": media_file.file_size_bytes,
+                        "media_type": chunk.media_type,
+                        "media_format": chunk.media_format,
+                    }
+                },
+            )
+        )
+    return _recording_result(
+        chunk,
+        recording_id=recording.id,
+        status_value=recording.status,
+        media_file_id=media_file.id if chunk.is_final else None,
+    )
+
+
+async def _materialize_recording_chunk(
+    db: AsyncSession,
+    chunk: RecordingChunk,
+) -> dict[str, Any]:
+    if chunk.metadata_mode == "meeting_data":
+        return await _materialize_meeting_data_chunk(db, chunk)
+    return await _materialize_db_chunk(db, chunk)
+
+
+async def _verify_recording_chunk(db: AsyncSession, chunk: RecordingChunk) -> bool:
+    if chunk.metadata_mode == "meeting_data":
+        meeting = await db.get(Meeting, chunk.meeting_id)
+        if meeting is None or not isinstance(meeting.data, dict):
+            return False
+        for recording in meeting.data.get("recordings") or []:
+            if not isinstance(recording, dict) or recording.get("session_uid") != chunk.session_uid:
+                continue
+            for media_file in recording.get("media_files") or []:
+                if (
+                    isinstance(media_file, dict)
+                    and media_file.get("type") == chunk.media_type
+                    and _receipt_in_history(media_file.get("ingested_chunks"), chunk)
+                ):
+                    return True
+        return False
+
+    recording = (
+        await db.execute(
+            select(Recording).where(
+                Recording.meeting_id == chunk.meeting_id,
+                Recording.session_uid == chunk.session_uid,
+                Recording.source == "bot",
+            )
+        )
+    ).scalars().first()
+    if recording is None:
+        return False
+    media_file = (
+        await db.execute(
+            select(MediaFile).where(
+                MediaFile.recording_id == recording.id,
+                MediaFile.type == chunk.media_type,
+            )
+        )
+    ).scalars().first()
+    return bool(
+        media_file
+        and _receipt_in_history(
+            (media_file.extra_metadata or {}).get("ingested_chunks"),
+            chunk,
+        )
+    )
+
+
+def _spooled_result(chunk: RecordingChunk) -> dict[str, Any]:
+    return {
+        "recording_id": chunk.recording_id,
+        "media_file_id": None,
+        "storage_path": chunk.storage_path,
+        "status": "spooled",
+        "chunk_seq": chunk.chunk_seq,
+        "spool_id": chunk.receipt_id,
+    }
+
+
+async def _accept_spooled_chunk(
+    db: AsyncSession,
+    chunk: RecordingChunk,
+    payload: bytes,
+    failure: Exception,
+) -> dict[str, Any]:
+    logger.warning(
+        "[recording-spool] preserving meeting_id=%s session_uid=%s "
+        "media_type=%s chunk_seq=%s after %s",
+        chunk.meeting_id,
+        chunk.session_uid,
+        chunk.media_type,
+        chunk.chunk_seq,
+        type(failure).__name__,
+        exc_info=True,
+    )
+    try:
+        entry = get_recording_spool().persist(chunk, payload)
+    except Exception as spool_error:
+        logger.critical(
+            "[recording-spool] durable persist failed for meeting_id=%s "
+            "session_uid=%s media_type=%s chunk_seq=%s error_type=%s",
+            chunk.meeting_id,
+            chunk.session_uid,
+            chunk.media_type,
+            chunk.chunk_seq,
+            type(spool_error).__name__,
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Recording could not be durably accepted",
+        ) from spool_error
+
+    try:
+        await db.rollback()
+    except Exception:
+        logger.error(
+            "[recording-spool] database rollback failed after spool commit "
+            "receipt=%s; durable spool remains authoritative",
+            entry.chunk.receipt_id[:12],
+            exc_info=True,
+        )
+    logger.warning(
+        "[recording-spool] accepted receipt=%s path=%s bytes=%s",
+        entry.chunk.receipt_id[:12],
+        entry.chunk.storage_path,
+        entry.chunk.file_size_bytes,
+    )
+    return _spooled_result(entry.chunk)
+
+
+async def replay_recording_spool_once(
+    *,
+    spool: Optional[RecordingSpool] = None,
+    storage_factory=None,
+    session_factory=None,
+) -> dict[str, int]:
+    spool = spool or get_recording_spool()
+    storage_factory = storage_factory or get_storage_client
+    session_factory = session_factory or async_session_local
+
+    async def materialize(chunk: RecordingChunk) -> None:
+        async with session_factory() as db:
+            try:
+                await _materialize_recording_chunk(db, chunk)
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def verify(chunk: RecordingChunk) -> bool:
+        async with session_factory() as db:
+            return await _verify_recording_chunk(db, chunk)
+
+    return await spool.replay_once(
+        storage_factory=storage_factory,
+        materialize=materialize,
+        verify_metadata=verify,
+    )
+
+
+async def _recording_spool_replay_loop(
+    spool: RecordingSpool,
+    stop_event: asyncio.Event,
+) -> None:
+    interval = max(
+        1.0,
+        float(os.getenv("RECORDING_SPOOL_REPLAY_INTERVAL_SECONDS", "30")),
+    )
+    while not stop_event.is_set():
+        try:
+            stats = await replay_recording_spool_once(spool=spool)
+            if any(stats.values()):
+                logger.info("[recording-spool] replay pass %s", stats)
+        except Exception as exc:
+            spool.last_error_type = type(exc).__name__
+            logger.error(
+                "[recording-spool] replay pass crashed; source entries remain",
+                exc_info=True,
+            )
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+        except asyncio.TimeoutError:
+            continue
+
+
+def start_recording_spool_replay() -> asyncio.Task:
+    global _spool_replay_stop, _spool_replay_task
+    if _spool_replay_task is not None and not _spool_replay_task.done():
+        return _spool_replay_task
+    spool = get_recording_spool()
+    isolated = spool.recover_startup_partials()
+    if isolated:
+        logger.error(
+            "[recording-spool] isolated %s interrupted partial entries at startup",
+            isolated,
+        )
+    _spool_replay_stop = asyncio.Event()
+    _spool_replay_task = asyncio.create_task(
+        _recording_spool_replay_loop(spool, _spool_replay_stop),
+        name="recording-spool-replay",
+    )
+    return _spool_replay_task
+
+
+async def stop_recording_spool_replay() -> None:
+    global _spool_replay_stop, _spool_replay_task
+    if _spool_replay_stop is not None:
+        _spool_replay_stop.set()
+    if _spool_replay_task is not None and not _spool_replay_task.done():
+        _spool_replay_task.cancel()
+        try:
+            await _spool_replay_task
+        except asyncio.CancelledError:
+            pass
+    _spool_replay_stop = None
+    _spool_replay_task = None
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -140,11 +752,15 @@ async def internal_upload_recording(
     chunk_seq: int = Form(default=0),
     db: AsyncSession = Depends(get_db),
 ):
+    meta: dict[str, Any] = {}
     if metadata:
         try:
-            meta = json.loads(metadata)
+            parsed_metadata = json.loads(metadata)
         except json.JSONDecodeError:
             raise HTTPException(status_code=422, detail="Invalid JSON in metadata")
+        if not isinstance(parsed_metadata, dict):
+            raise HTTPException(status_code=422, detail="Recording metadata must be a JSON object")
+        meta = parsed_metadata
         session_uid = session_uid or meta.get("session_uid")
         media_type = meta.get("media_type", media_type)
         media_format = meta.get("format", media_format)
@@ -154,355 +770,113 @@ async def internal_upload_recording(
             is_final = _to_bool(meta.get("is_final"), default=True)
         if "chunk_seq" in meta:
             try:
-                chunk_seq = int(meta.get("chunk_seq"))
+                chunk_seq = int(meta["chunk_seq"])
             except (TypeError, ValueError):
                 pass
 
     if not session_uid:
         raise HTTPException(status_code=422, detail="session_uid is required")
 
-    session_stmt = select(MeetingSession).where(MeetingSession.session_uid == session_uid)
+    session_stmt = select(MeetingSession).where(
+        MeetingSession.session_uid == session_uid
+    )
     meeting_session = (await db.execute(session_stmt)).scalars().first()
-
     if not meeting_session:
         if not is_final:
-            return {"status": "pending", "detail": f"Meeting session not ready yet: {session_uid}"}
-        raise HTTPException(status_code=404, detail=f"Meeting session not found: {session_uid}")
+            return {
+                "status": "pending",
+                "detail": f"Meeting session not ready yet: {session_uid}",
+            }
+        raise HTTPException(
+            status_code=404,
+            detail=f"Meeting session not found: {session_uid}",
+        )
 
     meeting = await db.get(Meeting, meeting_session.meeting_id)
     if not meeting:
-        raise HTTPException(status_code=404, detail=f"Meeting not found for session: {session_uid}")
-
-    user_id = meeting.user_id
-    file_data = await file.read()
-    file_size = len(file_data)
-
-    use_meeting_data = get_recording_metadata_mode() == "meeting_data"
-    meeting_data_dict = dict(meeting.data or {}) if use_meeting_data else {}
-    recordings_list = list(meeting_data_dict.get("recordings") or []) if use_meeting_data else []
-    existing_rec = None
-    existing_idx = None
-    legacy_id = _new_recording_numeric_id() if use_meeting_data else None
-
-    if use_meeting_data:
-        for idx, rec in enumerate(recordings_list):
-            if isinstance(rec, dict) and rec.get("session_uid") == session_uid and rec.get("source") == RecordingSource.BOT.value:
-                existing_rec = rec
-                existing_idx = idx
-                legacy_id = rec.get("id") or legacy_id
-                break
-
-    recording = None
-    if not use_meeting_data:
-        # Incremental-upload aware: look up an existing Recording for this
-        # session_uid first. Chunks 1..N reuse it; chunk 0 creates it. The
-        # one-shot legacy path lands here with chunk_seq=0 and no prior
-        # row — same as before.
-        existing_stmt = select(Recording).where(
-            Recording.meeting_id == meeting.id,
-            Recording.session_uid == session_uid,
-            Recording.source == "bot",
+        raise HTTPException(
+            status_code=404,
+            detail=f"Meeting not found for session: {session_uid}",
         )
-        recording = (await db.execute(existing_stmt)).scalars().first()
+
+    payload = await file.read()
+    metadata_mode = get_recording_metadata_mode()
+    use_meeting_data = metadata_mode == "meeting_data"
+    recording_id: Optional[int] = None
+    if use_meeting_data:
+        for recording_data in (meeting.data or {}).get("recordings") or []:
+            if (
+                isinstance(recording_data, dict)
+                and recording_data.get("session_uid") == session_uid
+                and recording_data.get("source") == RecordingSource.BOT.value
+            ):
+                recording_id = _safe_int(recording_data.get("id"), 0) or None
+                break
+        recording_id = recording_id or _new_recording_numeric_id()
+    else:
+        recording = (
+            await db.execute(
+                select(Recording).where(
+                    Recording.meeting_id == meeting.id,
+                    Recording.session_uid == session_uid,
+                    Recording.source == "bot",
+                )
+            )
+        ).scalars().first()
         if recording is None:
-            recording = Recording(meeting_id=meeting.id, user_id=user_id, session_uid=session_uid, source="bot", status="uploading")
+            recording = Recording(
+                meeting_id=meeting.id,
+                user_id=meeting.user_id,
+                session_uid=session_uid,
+                source="bot",
+                status="uploading",
+            )
             db.add(recording)
             await db.flush()
-    storage_id = legacy_id if use_meeting_data else recording.id
+        recording_id = int(recording.id)
 
-    # Incremental-upload storage path: per-session + per-media-type directory
-    # + zero-padded chunk index. media_type is part of the path because audio
-    # chunks and a video blob often share the same format (webm) — without
-    # the type prefix they'd collide on chunk_seq=0, and the second upload
-    # would silently overwrite the first (Bug C 2026-04-21: dashboard
-    # showed video-player UI but the MinIO object was an audio-only blob
-    # because audio overwrote video at .../000000.webm).
-    storage_path = f"recordings/{user_id}/{storage_id}/{session_uid}/{media_type}/{chunk_seq:06d}.{media_format}"
-    content_types = {"wav": "audio/wav", "webm": "video/webm", "opus": "audio/opus", "mp3": "audio/mpeg", "jpg": "image/jpeg", "png": "image/png"}
-    content_type = content_types.get(media_format, "application/octet-stream")
+    storage_path = (
+        f"recordings/{meeting.user_id}/{recording_id}/{session_uid}/"
+        f"{media_type}/{chunk_seq:06d}.{media_format}"
+    )
+    content_type = {
+        "wav": "audio/wav",
+        "webm": "video/webm",
+        "opus": "audio/opus",
+        "mp3": "audio/mpeg",
+        "jpg": "image/jpeg",
+        "png": "image/png",
+    }.get(media_format, "application/octet-stream")
+    chunk = RecordingChunk.create(
+        payload=payload,
+        meeting_id=meeting.id,
+        user_id=meeting.user_id,
+        recording_id=recording_id,
+        session_uid=session_uid,
+        media_type=media_type,
+        media_format=media_format,
+        duration_seconds=duration_seconds,
+        sample_rate=sample_rate,
+        is_final=is_final,
+        chunk_seq=chunk_seq,
+        storage_path=storage_path,
+        storage_backend=os.environ.get("STORAGE_BACKEND", "minio"),
+        content_type=content_type,
+        metadata_mode=metadata_mode,
+        request_metadata=meta,
+    )
 
     try:
-        storage = get_storage_client()
-        storage.upload_file(storage_path, file_data, content_type=content_type)
-    except Exception as e:
-        logger.error(f"Storage upload failed for {session_uid}: {e}", exc_info=True)
-        if recording:
-            recording.status = "failed"
-            recording.error_message = str(e)
-            await db.commit()
-        raise HTTPException(status_code=500, detail="Failed to upload recording to storage")
+        ensure_recording_object(get_storage_client(), chunk, payload)
+    except Exception as storage_error:
+        return await _accept_spooled_chunk(db, chunk, payload, storage_error)
 
-    if use_meeting_data:
-        # Media-file materialization policy (Bug C+D fix, 2026-04-21):
-        #   - Intermediate chunks (is_final=false) upload to MinIO for
-        #     SIGKILL safety but do NOT append media_files entries.
-        #   - The final chunk (is_final=true) + every distinct media_type
-        #     (audio, video) yields ONE media_files entry per type pointing
-        #     at the final-chunk storage_path.
-        #   - This gives the dashboard ONE audio entry + (optionally) ONE
-        #     video entry per recording, instead of N per-chunk entries
-        #     that confused the fragment player and the seek-to-segment
-        #     math. Per-chunk history is still reconstructable from the
-        #     MinIO listing under the session/type prefix.
-        #
-        # v0.10.5 Pack E.1.a — per-chunk durable media_files write (#268
-        # reproduction 2026-04-27).
-        #
-        # Pre-Pack-E.1.a: intermediate chunks went to MinIO/S3 but media_files
-        # was only updated on is_final=true. When the bot died mid-active
-        # (e.g. Playwright Execution context destroyed in production today),
-        # 31 chunks landed in S3 with media_files=[] in DB — orphaned.
-        #
-        # Now: every successful chunk upload UPDATES the per-type media_files
-        # entry with the latest chunk's metadata. Dashboard still sees ONE
-        # entry per type (audio, video) — UX unchanged from prior shape;
-        # what changes is the entry exists from chunk_seq=0 onward instead
-        # of waiting for is_final. Even mid-stream death leaves a partial
-        # recording row with `status=IN_PROGRESS` + the latest chunk's
-        # metadata, so the dashboard can show "Recording in progress (X
-        # chunks captured)" rather than "no recording."
-        #
-        # Concurrency: [PLATFORM] code review (#272 issuecomment-4327366063,
-        # 2026-04-27 13:42:17Z) flagged a stale-read race in the v1 shape:
-        # SELECT … FOR UPDATE was acquired AFTER snapshotting meeting.data,
-        # so two concurrent uploads for the same recording (e.g. audio +
-        # video chunk N) both saw media_files=[] pre-lock; one wrote
-        # [audio], the other (using its stale snapshot) wrote [video] —
-        # losing the audio entry despite both S3 uploads succeeding.
-        #
-        # v2 shape (this commit): hold the row lock from BEFORE the
-        # snapshot until after the commit. The S3 upload above stays
-        # OUTSIDE the lock — it's idempotent on the storage_path key, so
-        # no need to serialize S3 round-trips. Only the JSONB read+derive
-        # +write is inside the critical section. Latency cost: one chunk
-        # per ~10s per recording; sub-millisecond lock contention even
-        # under heavy parallel chunk arrival.
-        #
-        # Pre-lock find at line ~187 derives `legacy_id` so the S3
-        # storage_path can be built BEFORE we hold the lock. In the rare
-        # double-create race (two requests both first-chunk-of-session,
-        # neither sees existing_rec pre-lock), each generates a different
-        # random legacy_id and uploads to a different S3 directory; the
-        # post-lock re-find resolves which rec wins, and the loser's
-        # upload is referenced by its OWN storage_path entry under the
-        # winning rec's media_files (paths are self-describing — no data
-        # loss; mild S3 directory fragmentation only).
-        #
-        # Option B (separate recording_chunks table) remains the cleaner
-        # long-term shape but requires migration → deferred to v0.11.x.
-        from sqlalchemy import select as _sql_select
-        # Lock FIRST, then re-snapshot under the lock. This is the
-        # critical-section entry — every JSONB read below must see a
-        # linearizable view, not the pre-lock snapshot at line ~181.
-        locked_meeting = (await db.execute(
-            _sql_select(Meeting)
-            .where(Meeting.id == meeting_session.meeting_id)
-            .with_for_update()
-        )).scalar_one()
-        meeting = locked_meeting
-        meeting_data_dict = dict(meeting.data or {})
-        recordings_list = list(meeting_data_dict.get("recordings") or [])
-        # Re-find existing_rec under the FRESH snapshot. This may differ
-        # from the pre-lock find at line ~187 if a concurrent request
-        # created the rec while we were in S3 upload. Adopt the canonical
-        # legacy_id from the existing rec so subsequent media_files
-        # entries reference the right rec, even if our S3 upload used a
-        # different legacy_id (see above on the rare double-create race).
-        existing_rec = None
-        existing_idx = None
-        for idx, rec in enumerate(recordings_list):
-            if isinstance(rec, dict) and rec.get("session_uid") == session_uid and rec.get("source") == RecordingSource.BOT.value:
-                existing_rec = rec
-                existing_idx = idx
-                legacy_id = rec.get("id") or legacy_id
-                break
-
-        if existing_rec is None:
-            rec_payload = {
-                "id": legacy_id,
-                "meeting_id": meeting.id,
-                "user_id": user_id,
-                "session_uid": session_uid,
-                "source": RecordingSource.BOT.value,
-                "status": RecordingStatus.COMPLETED.value if is_final else RecordingStatus.IN_PROGRESS.value,
-                "created_at": datetime.utcnow().isoformat(),
-                "completed_at": datetime.utcnow().isoformat() if is_final else None,
-                "media_files": [],
-            }
-            existing_idx = len(recordings_list)
-            recordings_list.append(rec_payload)
-            was_completed = False
-        else:
-            rec_payload = dict(existing_rec)
-            was_completed = rec_payload.get("status") == RecordingStatus.COMPLETED.value
-
-        status_transitioned_to_completed = False
-        prior_media_files = list(rec_payload.get("media_files") or [])
-        prior_count = len(prior_media_files)
-        prior_types = {mf.get("type") for mf in prior_media_files}
-        # Determine action: appended (new media_type) vs in_place (same type, latest-metadata refresh)
-        chunk_action = "appended" if media_type not in prior_types else "in_place"
-        # Find existing entry of same media_type (the design contract is: ONE entry per type
-        # per recording — see Pack E.1.a comment block above). Pre-fix the in_place branch
-        # OVERWROTE file_size_bytes with the latest chunk's size, leaving the dashboard /
-        # API showing e.g. "479KB" for a recording that had 36 chunks totalling ~17MB.
-        # v0.10.5 (post-prod-telemetry 2026-04-30): accumulate cumulative_bytes and
-        # cumulative_chunk_count, refresh storage_path / chunk_seq / is_final on the SAME
-        # entry so callers see honest sizing.
-        prior_same_type = next(
-            (mf for mf in prior_media_files if mf.get("type") == media_type),
-            None,
-        )
-        prior_bytes = int((prior_same_type or {}).get("file_size_bytes") or 0) if prior_same_type else 0
-        prior_chunk_count = int((prior_same_type or {}).get("chunk_count") or (1 if prior_same_type else 0))
-        prior_first_chunk_at = (prior_same_type or {}).get("first_chunk_at") if prior_same_type else None
-        # When ingesting a new entry for an existing type, accumulate bytes;
-        # for a brand-new type entry (chunk_seq=0 path), bytes = file_size.
-        cumulative_bytes = (prior_bytes + file_size) if prior_same_type else file_size
-        cumulative_chunk_count = (prior_chunk_count + 1) if prior_same_type else 1
-        first_chunk_at = prior_first_chunk_at or datetime.utcnow().isoformat()
-        existing_media_files = [
-            mf for mf in prior_media_files
-            if mf.get("type") != media_type
-        ]
-        # Pack U.7 — preserve master path against late-chunk overwrite.
-        # If recording_finalizer.master already committed (storage_path ends at
-        # /audio/master.{webm|wav} OR is_final=True), a late-arriving chunk POST
-        # from a graceful-leaving bot must NOT stomp storage_path back to its
-        # own chunk path. Real-meeting test on helm 2026-05-02 caught the race:
-        # chunk N+1 landed AFTER Pack U.5 wrote master, then post_meeting_
-        # reconciler saw is_final=False and overrode finalized_by → dashboard
-        # served chunk path instead of master and "Preparing audio..." stuck.
-        prior_sp = (prior_same_type or {}).get("storage_path") or ""
-        prior_is_final = bool((prior_same_type or {}).get("is_final"))
-        master_finalized = (
-            prior_sp.endswith("/audio/master.webm")
-            or prior_sp.endswith("/audio/master.wav")
-            or prior_is_final
-        )
-        new_storage_path = prior_sp if master_finalized else storage_path
-        new_is_final = True if master_finalized else is_final
-        if master_finalized and not is_final:
-            logger.warning(
-                "[E1A] late_chunk_after_finalize meeting_id=%s recording_id=%s media_type=%s "
-                "chunk_seq=%s — preserving master storage_path=%s",
-                meeting_id, recording_id, media_type, chunk_seq, prior_sp,
-            )
-        existing_media_files.append({
-            "id": (prior_same_type or {}).get("id") or _new_recording_numeric_id(),
-            "type": media_type,
-            "format": media_format,
-            "storage_path": new_storage_path,
-            "storage_backend": os.environ.get("STORAGE_BACKEND", "minio"),
-            "file_size_bytes": cumulative_bytes,
-            "last_chunk_size_bytes": file_size,
-            "chunk_count": cumulative_chunk_count,
-            "duration_seconds": duration_seconds,
-            "chunk_seq": chunk_seq,
-            "first_chunk_at": first_chunk_at,
-            "metadata": {"sample_rate": sample_rate} if sample_rate else {},
-            "created_at": datetime.utcnow().isoformat(),
-            "is_final": new_is_final,
-            "finalized_at": (prior_same_type or {}).get("finalized_at") if master_finalized else (prior_same_type or {}).get("finalized_at"),
-            "finalized_by": (prior_same_type or {}).get("finalized_by") if master_finalized else (prior_same_type or {}).get("finalized_by"),
-        })
-        rec_payload["media_files"] = existing_media_files
-        # v0.10.5 Pack E.1.a observability — [PLATFORM] ASK 2 (#272
-        # issuecomment-4327839749 → 14:32Z reply). Structured single-line
-        # log per chunk write, greppable for ad-hoc validation under
-        # `kubectl logs`. action=`appended` (new media_type entry) or
-        # `in_place` (same type, latest-metadata refresh). The third
-        # value `raced_lost` from [PLATFORM]'s spec wouldn't appear
-        # post-fix; expecting 0 occurrences over 7d post-deploy is the
-        # smoke-signal the production observer keys off.
-        logger.info(
-            "[E1A] chunk_write meeting_id=%s recording_id=%s media_type=%s "
-            "chunk_seq=%s prior_count=%s action=%s is_final=%s",
-            meeting.id, rec_payload.get("id"), media_type,
-            chunk_seq, prior_count, chunk_action, is_final,
-        )
-        if is_final:
-            rec_payload["status"] = RecordingStatus.COMPLETED.value
-            rec_payload["completed_at"] = datetime.utcnow().isoformat()
-            status_transitioned_to_completed = not was_completed
-        else:
-            # Intermediate chunk: keep IN_PROGRESS but durably-write the
-            # latest media_files entry so dashboard shows partial recording.
-            #
-            # v0.10.5 R2 — defense-in-depth: do NOT downgrade COMPLETED
-            # back to IN_PROGRESS. If a stray late chunk arrives after
-            # the reconciler set status=COMPLETED (e.g. bot uploaded one
-            # more chunk during shutdown grace), preserve the terminal
-            # state. The terminal state is sticky — only is_final=true
-            # promotes IN_PROGRESS → COMPLETED, never the reverse.
-            #
-            # Concrete scenario this protects against (observed
-            # 2026-04-30 on bots 36/37/40/41 pre-R1): bot kept uploading
-            # after meeting was marked completed, each non-final chunk
-            # rewrote status=IN_PROGRESS, post_meeting_reconciler's
-            # is_final flag flip got clobbered, dashboard stuck on
-            # "preparing audio" indefinitely. Pairs with R1 root fix —
-            # R1 stops the late chunks at the source; R2 makes the
-            # status field robust even when late chunks slip through.
-            if not was_completed:
-                rec_payload["status"] = RecordingStatus.IN_PROGRESS.value
-        recordings_list[existing_idx] = rec_payload
-        meeting_data_dict["recordings"] = recordings_list
-        meeting.data = meeting_data_dict
-        attributes.flag_modified(meeting, "data")
-        await db.commit()
-        if status_transitioned_to_completed:
-            asyncio.create_task(send_event_webhook(meeting.id, "recording.completed", {"recording": rec_payload}))
-        final_media = rec_payload.get("media_files") or []
-        mf_id = final_media[-1]["id"] if (is_final and final_media) else None
-        return {"recording_id": rec_payload["id"], "media_file_id": mf_id, "storage_path": storage_path, "status": rec_payload["status"], "chunk_seq": chunk_seq}
-
-    # DB mode — same materialization policy as meeting_data mode (Bug C+D fix):
-    # intermediate chunks upload to MinIO for SIGKILL safety but do NOT create
-    # a MediaFile row. On is_final=true, one MediaFile row per media_type is
-    # created (replacing any earlier same-type row for this Recording).
-    was_completed = recording.status == "completed"
-    media_file = None
-    if is_final:
-        # Retire any existing MediaFile for this recording + media_type.
-        from sqlalchemy import delete
-        await db.execute(
-            delete(MediaFile).where(
-                MediaFile.recording_id == recording.id,
-                MediaFile.type == media_type,
-            )
-        )
-        file_metadata = {"chunk_seq": chunk_seq}
-        if sample_rate:
-            file_metadata["sample_rate"] = sample_rate
-        media_file = MediaFile(
-            recording_id=recording.id,
-            type=media_type,
-            format=media_format,
-            storage_path=storage_path,
-            storage_backend=os.environ.get("STORAGE_BACKEND", "minio"),
-            file_size_bytes=file_size,
-            duration_seconds=duration_seconds,
-            extra_metadata=file_metadata,
-        )
-        db.add(media_file)
-        recording.status = "completed"
-        recording.completed_at = datetime.utcnow()
-    else:
-        # Keep in-progress; never downgrade from completed → uploading if a
-        # late chunk arrives after a final.
-        if not was_completed:
-            recording.status = "uploading"
-    await db.commit()
-    await db.refresh(recording)
-    if media_file:
-        await db.refresh(media_file)
-
-    if is_final and not was_completed:
-        asyncio.create_task(send_event_webhook(meeting.id, "recording.completed", {
-            "recording": {"id": recording.id, "meeting_id": recording.meeting_id, "session_uid": session_uid, "status": recording.status, "media_file_id": (media_file.id if media_file else None), "file_size_bytes": file_size, "media_type": media_type, "media_format": media_format}
-        }))
-    return {"recording_id": recording.id, "media_file_id": (media_file.id if media_file else None), "storage_path": storage_path, "status": recording.status, "chunk_seq": chunk_seq}
+    try:
+        return await _materialize_recording_chunk(db, chunk)
+    except Exception as metadata_error:
+        # The object is durable, but retain a local replay source until the
+        # independently committed metadata receipt can be proven as well.
+        return await _accept_spooled_chunk(db, chunk, payload, metadata_error)
 
 
 @router.get("/recordings", response_model=RecordingListResponse, summary="List recordings for the authenticated user")

@@ -47,6 +47,9 @@ Bot lifecycle management service. Handles meeting CRUD, voice agent controls (TT
 
 #### Health
 - `GET /health` → `{"status": "ok"}`
+- `GET /health/recording-spool` — pending bytes/entries, terminal failures,
+  quarantined corruption, oldest backlog age, and last replay result (`503`
+  while operator action or replay is pending)
 
 ## How
 
@@ -62,6 +65,11 @@ Bot lifecycle management service. Handles meeting CRUD, voice agent controls (TT
 | `CORS_ORIGINS` | no | `http://localhost:3000,...` | Comma-separated CORS origins |
 | `ADMIN_TOKEN` | yes | — | Secret for minting meeting JWTs |
 | `TRANSCRIPTION_COLLECTOR_URL` | no | `http://transcription-collector:8000` | Transcription collector |
+| `RECORDING_SPOOL_DIR` | no | `/data/recordings/meeting-api-spool` | Persistent recording chunk spool root |
+| `RECORDING_SPOOL_REPLAY_INTERVAL_SECONDS` | no | `30` | Seconds between bounded replay passes |
+| `RECORDING_SPOOL_BATCH_SIZE` | no | `25` | Maximum entries attempted per replay pass |
+| `RECORDING_SPOOL_MAX_ATTEMPTS` | no | `12` | Attempts before an entry is retained in `failed/` for operator recovery |
+| `RECORDING_SPOOL_RETRY_MAX_SECONDS` | no | `300` | Maximum per-entry exponential retry delay |
 
 ## Production Readiness
 
@@ -147,4 +155,3 @@ The service has solid domain logic, good test coverage of happy paths, and a wel
 | 6 | Runtime API reachable at `RUNTIME_API_URL` for container lifecycle | 20 | ceiling | untested | — | — | — |
 
 Confidence: 0 (untested)
-
