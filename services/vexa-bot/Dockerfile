@@ -45,6 +45,15 @@ RUN apt-get update && apt-get install -y \
     fluxbox \
     && rm -rf /var/lib/apt/lists/*
 
+# Playwright base tags can advance their bundled Node major independently.
+# Keep build-time npm/npx on the same pinned Node 20 toolchain as the native
+# addon stage so a fresh upstream base cannot silently change bot behavior.
+COPY --from=native-builder /usr/local/bin/node /usr/local/bin/node
+COPY --from=native-builder /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sfn ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sfn ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && node --version | grep -Eq '^v20\.'
+
 # Copy workspace files
 COPY core/package*.json ./core/
 COPY core/tsconfig.json ./core/
@@ -99,6 +108,15 @@ RUN export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -
     && mkdir -p /run/sshd \
     && sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config \
     && sed -i 's/#PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+
+# The final image must also run the bot on Node 20; pinning only the native
+# builder is insufficient because the Playwright runtime currently ships a
+# newer Node major.
+COPY --from=native-builder /usr/local/bin/node /usr/local/bin/node
+COPY --from=native-builder /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sfn ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sfn ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && node --version | grep -Eq '^v20\.'
 
 # Copy workspace package files (for runtime dependencies)
 COPY --from=native-builder /app/vexa-bot/package*.json ./
