@@ -181,26 +181,33 @@ timestamp falls inside its exact meeting/session interval and can therefore be
 anchored to the corresponding session UID. These are partial recovery sources,
 not complete recordings: retained bot logs are tail-limited, and meeting 39 has
 one maximal payload explicitly truncated by the bot's 80-character log limit.
-Raw rows must be archived before any idempotent backfill transaction.
+The raw rows were archived before mutation. The manifest-bound transaction
+inserted 9/6/7 rows for meetings 23/27/39, and its exact rerun inserted zero;
+the recovered output remains explicitly `INCOMPLETE_TAIL_ONLY`.
 
 ### Additional live collector backlog outside the 20-row matrix
 
-Redis `collector_group` has lag `0` but retains five transcription messages in
-its pending-entry list: three for meeting 8 and two for meeting 17, each idle
-for roughly 55-56 days with one delivery. `/readyz` returns 200 with three live
-tasks and `/health/collector` returns 200 because its rule only evaluates group
-lag plus consumer idle. The startup claimant also checks pending dictionaries
-for key `idle`, while the installed redis-py client exposes
-`time_since_delivered`; consequently none of these entries is selected.
+At the pre-recovery snapshot, Redis `collector_group` had lag `0` but retained
+five transcription messages in its pending-entry list: three for meeting 8 and
+two for meeting 17, each idle for roughly 55-56 days with one delivery.
+`/readyz` returned 200 and `/health/collector` returned 200 because its rule did
+not fail on stale PEL state. The startup claimant also checked pending
+dictionaries for key `idle`, while the installed redis-py client exposed
+`time_since_delivered`; consequently none of these entries was selected.
 
 Meetings 8 and 17 already have 123 and 84 Postgres transcript rows, but all
 five pending segment-ID fingerprints are absent. Text fingerprints combined
 with start/end tolerances are also absent, so these are not duplicate IDs for
-already-persisted content. The messages are an additional recoverable source.
-They remain unacknowledged and unchanged; raw stream payloads must be archived
-before an idempotent backfill and reclaim repair.
+already-persisted content. The messages were archived unchanged before replay.
+An intermediate fixed-reclaimer restart then exposed an additional defect: all
+five authentic tokens had expired while queued, and the processor ACKed them as
+skips without writing rows. Exact stream copies remained and PostgreSQL stayed
+at 681. The original PEL replay was aborted; the hardened Redis-read-only
+recovery inserted 5/5 exact rows in PostgreSQL and reran at `inserted=0,
+already_present=5`. Final state is stream exact 5/5, PostgreSQL exact 5/5, PEL
+0/5, collector lag 0.
 
-## API, dashboard, WebSocket, and final delivery
+## Pre-recovery API, dashboard, WebSocket, and final delivery
 
 - With a current `tx`-scoped token, `GET /meetings/{id}` is HTTP 200 for all 20
   rows and reflects the DB status in the matrix.
@@ -218,15 +225,21 @@ before an idempotent backfill and reclaim repair.
   37-39. It is `UNKNOWN` for the other attempts. That callback only finalizes
   lifecycle state; it does not prove a final transcript was delivered.
 
+After recovery, the public transcript API returns HTTP 200 with 126, 86, 9, 6,
+and 7 segments for meetings 8, 17, 23, 27, and 39 respectively. This proves
+final API accessibility; it does not retrospectively prove historical
+WebSocket/dashboard-client receipt.
+
 ## Current-state snapshot (not retroactive incident proof)
 
 | Component | Live evidence at snapshot |
 |---|---|
-| RTX 3090 | `PRESENT`, driver 580.159.03, 24,576 MiB total / 23,375 MiB used, 14% utilization. |
-| `vexaai/vexa-bot:latest` | `PRESENT`, image `7fb159b0294b`, created 2026-07-10T16:41:36Z. |
-| Vexa core | runtime-api, meeting-api, API gateway, and Postgres `running` + Docker `healthy`; meeting-api lists 344 MinIO objects and its storage client passes an exact byte round-trip canary. |
+| RTX 3090 | `PRESENT`, driver 580.159.03, 24,576 MiB total / 23,324 MiB used, 0% utilization at the final snapshot. |
+| `vexaai/vexa-bot:latest` | `PRESENT`, image `51b5c0227e7a`, runtime Node `v20.20.2`; Google Meet, Teams, and Zoom bundles all present. |
+| Vexa core | runtime-api, API gateway, and Postgres running; meeting-api is Docker-healthy on final image `c5b22aa75d25`, lists 344 MinIO objects, and its storage client passes an exact byte round-trip canary. MinIO remains on `vexa-network` with alias `minio`. |
 | Transcription | lb running; both workers `healthy`, model `large-v3-turbo`, device `cuda`; the repository WAV fixture returned the exact expected sentence, positive duration, and a non-empty segment through the live lb. This is recovery after meeting 39, not evidence of health during it. |
-| Guards | bot-image guard timer enabled/active; service results success. |
+| Backlogs | collector lag/PEL 0; both Redis quarantine classes 0; recording-spool pending/failed/quarantined 0; deferred pending/overdue/exhausted/permanent 0. |
+| Guards | bot-image guard timer enabled/active; output-health timer enabled/active/waiting every ten minutes; post-restart output-health service result success. |
 
 ## Log coverage and confidence limits
 

@@ -14,7 +14,10 @@ from meeting_api.collector.canary import (
     process_collector_canary,
     run_collector_canary_probe,
 )
-from meeting_api.collector.processors import process_stream_message
+from meeting_api.collector.processors import (
+    MeetingTokenValidation,
+    process_stream_message,
+)
 
 NOW_MS = 1_750_000_000_000
 NONCE = "b" * 32
@@ -162,8 +165,11 @@ async def test_ordinary_transcription_processing_is_unchanged():
     session_context.__aexit__ = AsyncMock(return_value=False)
 
     with patch(
-        "meeting_api.collector.processors.verify_meeting_token",
-        return_value={"meeting_id": 42},
+        "meeting_api.collector.processors.validate_meeting_token",
+        return_value=MeetingTokenValidation(
+            claims={"meeting_id": 42},
+            expired=False,
+        ),
     ):
         with patch(
             "meeting_api.collector.processors.async_session_local",

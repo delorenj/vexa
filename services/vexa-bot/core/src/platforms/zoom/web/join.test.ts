@@ -149,6 +149,7 @@ expect(
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { fileURLToPath } from 'url';
 
 console.log('\n=== audio_join_failed escalation — structural regression check ===');
 
@@ -177,7 +178,7 @@ function expectFileContains(
   }
 }
 
-const PREPARE_TS = path.join(__dirname, 'prepare.ts');
+const PREPARE_TS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'prepare.ts');
 
 // Escalation entrypoint must exist + import must be present.
 expectFileContains(

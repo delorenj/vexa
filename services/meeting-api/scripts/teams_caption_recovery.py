@@ -28,7 +28,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, NoReturn, Sequence
 
 
 TOOL_NAME = "teams-caption-recovery"
@@ -82,7 +82,7 @@ class RecoveryRefusal(RuntimeError):
         return result
 
 
-def _refuse(code: str, *, meeting_id: int | None = None) -> None:
+def _refuse(code: str, *, meeting_id: int | None = None) -> NoReturn:
     raise RecoveryRefusal(code, meeting_id=meeting_id)
 
 
