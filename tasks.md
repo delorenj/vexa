@@ -12,6 +12,7 @@ Safety invariants:
 
 ## Work groups
 
+- [ ] Implement local meeting-presence detection and idempotent Teams auto-join, with a shared provider event boundary and safe user-service installation artifacts. **CLAIMED by Team Daedalus (Session: team-daedalus-presence)**
 - [x] Reconstruct the recent incident population and evidence matrix (meetings 20–39): DB/session state, join evidence, recordings/chunks, ASR outcomes, transcript persistence, API/websocket/final accessibility, dashboard evidence, and failure class. **COMPLETED by Agent Buttercup (Commit: d0ab2f24; integrated as c0af6d03)**
 - [x] Prove dominant root causes through live runtime and code-path analysis; identify the smallest coherent repair set. **COMPLETED by Taskforce Blackbird: false terminal classification, uncoupled ASR health, missing MinIO network endpoint, dropped recording chunks, and discarded Teams captions.**
 - [x] Make terminal lifecycle outcomes honest across both callback paths and add direct regression coverage. **COMPLETED by Sir Fix-a-Lot (Commit: 6e20c0fb; integrated as 668adf8f; 79 tests passed).**
@@ -26,6 +27,7 @@ Safety invariants:
 
 ## Orchestration log
 
+- 2026-07-18: Created branch/worktree `epic-meeting-presence-autojoin` at `worktrees/team-daedalus-presence` and launched Team Daedalus in Zellij session `team-daedalus-presence` for the Teams-first local-presence detector, URL resolver, idempotent Vexa auto-join path, shared adapter contract, and deterministic tests. The primary orchestrator retained host installation and live-safe validation ownership.
 - 2026-07-15: Taskforce Blackbird entered `plan`; no prior `tasks.md` existed.
 - 2026-07-15: Created branch/worktree `worker-blackbird-evidence` at `worktrees/worktree-buttercup` for Agent Buttercup's read-only incident reconstruction.
 - 2026-07-15: The first OpenCode launch did not survive its provider failure. Relaunched Agent Buttercup with `codex exec --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust -C /home/delorenj/code/vexa/worktrees/taskforce-blackbird/worktrees/worktree-buttercup - < .agent-buttercup-prompt.md` in Zellij session `agent-buttercup-blackbird`.
