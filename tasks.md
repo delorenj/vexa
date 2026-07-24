@@ -12,6 +12,7 @@ Safety invariants:
 
 ## Work groups
 
+- [x] Diagnose and restore the 2026-07-24 Teams bot-creation failure (`runtime-api` Docker create HTTP 404), preserving live data and adding the smallest durable guard if required. **COMPLETED by WidgetWhisperer (worker commit: `f683d5f1`; integrated as `08e10e6e`). Live meeting 54 reached `active`, persisted transcripts, and accepted recording chunks after runtime image/network alignment plus spool ownership and live MinIO credential parity repair.**
 - [ ] Implement local meeting-presence detection and idempotent Teams auto-join, with a shared provider event boundary and safe user-service installation artifacts. **CLAIMED by Team Daedalus (Session: team-daedalus-presence)**
 - [x] Reconstruct the recent incident population and evidence matrix (meetings 20–39): DB/session state, join evidence, recordings/chunks, ASR outcomes, transcript persistence, API/websocket/final accessibility, dashboard evidence, and failure class. **COMPLETED by Agent Buttercup (Commit: d0ab2f24; integrated as c0af6d03)**
 - [x] Prove dominant root causes through live runtime and code-path analysis; identify the smallest coherent repair set. **COMPLETED by Taskforce Blackbird: false terminal classification, uncoupled ASR health, missing MinIO network endpoint, dropped recording chunks, and discarded Teams captions.**
@@ -27,6 +28,7 @@ Safety invariants:
 
 ## Orchestration log
 
+- 2026-07-24: Created branch/worktree `incident-teams-join-widgetwhisperer` at `worktrees/worktree-widgetwhisperer-teams` and launched WidgetWhisperer in Zellij session `vexa-widgetwhisperer-teams`. Live evidence showed meeting-api/runtime-api requested missing bot tag `vexaai/vexa-bot:dev` and nonexistent Docker network `vexa_vexa`; the image guard checked only `:latest`, masking the drift. Integrated `08e10e6e`, recreated only the two stateless APIs with `vexaai/vexa-bot:latest` and `vexa-network`, and retried the retained Teams URL without printing it. Meeting 54 transitioned `requested → joining → awaiting_admission → active`; the bot attached audio, ASR persisted transcript rows, the recording spool was made writable, runtime MinIO credential parity was restored without printing secrets, five preserved chunks replayed successfully, and subsequent uploads returned HTTP 201.
 - 2026-07-18: Created branch/worktree `epic-meeting-presence-autojoin` at `worktrees/team-daedalus-presence` and launched Team Daedalus in Zellij session `team-daedalus-presence` for the Teams-first local-presence detector, URL resolver, idempotent Vexa auto-join path, shared adapter contract, and deterministic tests. The primary orchestrator retained host installation and live-safe validation ownership.
 - 2026-07-15: Taskforce Blackbird entered `plan`; no prior `tasks.md` existed.
 - 2026-07-15: Created branch/worktree `worker-blackbird-evidence` at `worktrees/worktree-buttercup` for Agent Buttercup's read-only incident reconstruction.
