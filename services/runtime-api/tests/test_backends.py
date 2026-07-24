@@ -1,14 +1,14 @@
 """Tests for backend implementations — unit-level, no real Docker/Redis/K8s."""
 
+import asyncio
 import os
 import signal
-import asyncio
-from unittest.mock import patch, MagicMock, AsyncMock
+from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from runtime_api.backends import Backend, ContainerInfo, ContainerSpec
-
 
 # --- Backend ABC ---
 
@@ -218,6 +218,37 @@ def test_docker_env_list_special_chars():
     env_list = [f"{k}={v}" for k, v in env.items()]
     assert 'URL=http://host:8080/path?q=1&r=2' in env_list
     assert 'JSON={"key":"val"}' in env_list
+
+
+@pytest.mark.parametrize(
+    "daemon_message",
+    [
+        "No such image: vexaai/vexa-bot:dev",
+        "network vexa_vexa not found",
+    ],
+)
+def test_docker_create_error_includes_daemon_dependency_message(daemon_message):
+    """Docker create failures retain the exact missing dependency."""
+    from runtime_api.backends.docker import DockerBackend
+
+    response = MagicMock()
+    response.status_code = 404
+    response.json.return_value = {"message": daemon_message}
+    response.raise_for_status.side_effect = requests.exceptions.HTTPError(
+        "404 Client Error", response=response
+    )
+
+    session = MagicMock()
+    session.post.return_value = response
+
+    backend = DockerBackend()
+    backend._socket_url = "http+unix://docker"
+    backend._session = session
+    spec = ContainerSpec(name="meeting-53-deadbeef", image="vexaai/vexa-bot:dev")
+
+    with pytest.raises(requests.exceptions.HTTPError) as exc_info:
+        backend._create_sync(spec)
+    assert str(exc_info.value) == f"Docker container create failed (404): {daemon_message}"
 
 
 # --- K8s backend: pod spec ---

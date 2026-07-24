@@ -11,6 +11,7 @@ import json
 import logging
 from typing import Any, AsyncIterator, Optional
 
+import requests
 import requests_unixsocket
 
 from runtime_api import config
@@ -200,7 +201,19 @@ class DockerBackend(Backend):
             if state != "running":
                 self._start_sync(spec.name)
             return cid
-        resp.raise_for_status()
+        try:
+            resp.raise_for_status()
+        except requests.exceptions.HTTPError as exc:
+            try:
+                daemon_message = resp.json().get("message", "")
+            except (AttributeError, ValueError):
+                daemon_message = ""
+            if daemon_message:
+                raise requests.exceptions.HTTPError(
+                    f"Docker container create failed ({resp.status_code}): {daemon_message}",
+                    response=resp,
+                ) from exc
+            raise
         container_id = resp.json().get("Id", "")
         logger.info(f"Created container {spec.name} ({container_id[:12]})")
 
@@ -324,5 +337,4 @@ def _extract_ports(port_list: list[dict]) -> dict[str, int]:
         if public and private:
             result[str(private)] = public
     return result
-
 

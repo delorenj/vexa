@@ -133,7 +133,7 @@ services:
     ports:
       - "127.0.0.1:${RUNTIME_API_PORT:-8090}:8090"
     environment:
-      - DOCKER_NETWORK=${COMPOSE_PROJECT_NAME:-vexa}_vexa
+      - DOCKER_NETWORK=${DOCKER_NETWORK:-vexa-network}
       - AGENT_IMAGE=${AGENT_IMAGE}
       - BROWSER_IMAGE=${BROWSER_IMAGE}
       - REDIS_URL=redis://redis:6379
@@ -286,7 +286,7 @@ services:
       - RUNTIME_API_TOKEN=${BOT_API_TOKEN:-}
       - MEETING_API_URL=http://meeting-api:8080
       - BOT_IMAGE_NAME=${BROWSER_IMAGE}
-      - DOCKER_NETWORK=${COMPOSE_PROJECT_NAME:-vexa}_vexa
+      - DOCKER_NETWORK=${DOCKER_NETWORK:-vexa-network}
       - TTS_SERVICE_URL=http://tts-service:8002
       # agent-api is not shipped in this compose profile. Operators can opt in
       # with POST_MEETING_HOOKS, but the default must not point at a disabled

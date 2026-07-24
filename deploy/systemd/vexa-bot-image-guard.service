@@ -1,5 +1,5 @@
 [Unit]
-Description=Vexa bot-image guard — rebuild vexaai/vexa-bot:latest if a prune removed it
+Description=Vexa bot-image guard — rebuild the configured bot image if a prune removed it
 Documentation=file:%h/code/vexa/scripts/ensure-vexa-bot-image.sh
 
 [Service]
