@@ -32,17 +32,27 @@ except ImportError as e:
             f.flush()
             f.readline()  # discard PONG
 
+    KIND_MARKERS = {"event": "evt", "command": "cmd", "reply": "rpy"}
+
     def build_envelope(**kwargs):
-        # Barebones CloudEvent envelope
+        # Barebones CloudEvent envelope mirroring core.envelope under the
+        # Bloodbank Event Naming Contract v1: the type is exactly
+        # bloodbank.<domain>.<entity>.<action> and the subject is that same
+        # string with the kind marker inserted after the vendor token. Derive
+        # both from ce_type so the fallback can never publish a shape the real
+        # builder would reject.
         ce_type = kwargs.get("ce_type")
         parts = ce_type.split(".")
-        domain = parts[2] if len(parts) > 2 else "vexa"
+        if len(parts) != 4:
+            raise ValueError(f"type {ce_type!r} must be exactly 4 dotted tokens")
+        vendor, domain, entity, action = parts
+        marker = KIND_MARKERS[kwargs.get("kind", "event")]
         return {
             "specversion": "1.0",
             "id": kwargs.get("event_id") or str(uuid.uuid4()),
             "source": kwargs.get("source"),
             "type": ce_type,
-            "subject": kwargs.get("subject") or f"bloodbank.evt.v1.{domain}.transcription.started",
+            "subject": kwargs.get("subject") or f"{vendor}.{marker}.{domain}.{entity}.{action}",
             "time": datetime.utcnow().isoformat() + "Z",
             "datacontenttype": "application/json",
             "correlationid": kwargs.get("correlation_id"),
@@ -93,15 +103,24 @@ except Exception as e:
 
 # Build and publish CloudEvent to Bloodbank event bus
 try:
-    ce_type = "bloodbank.v1.vexa.transcription.started" if status == "recovered" else "bloodbank.v1.vexa.transcription.failed"
+    # Bloodbank Event Naming Contract v1: bloodbank.<domain>.<entity>.<action>,
+    # four tokens, no version token. "vexa" is NOT an allowed domain (see
+    # ALLOWED_DOMAINS in bloodbank/services/agent-hooks/core/validate.py) --
+    # the allowed domain for transcription facts is "audio", and the vexa
+    # identity moves into the payload alongside the rest of the service context.
+    ce_type = "bloodbank.audio.transcription.started" if status == "recovered" else "bloodbank.audio.transcription.failed"
     correlation_id = str(uuid.uuid4())
     
     actor = {
-        "type": "system",
-        "agent_id": "vexa.transcription.monitor",
+        "type": "service",
+        "agent_id": "service:vexa-transcription-monitor",
     }
     
     data = {
+        # Product/repo identity lives here now that it is out of the type.
+        "project": "vexa",
+        "component": "transcription-service",
+        "compose_file": COMPOSE_FILE,
         "status": status,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "message": "Transcription service workers and load balancer auto-started successfully." if status == "recovered" else "Transcription service auto-startup failed."
@@ -117,7 +136,7 @@ try:
         data=data,
         correlation_id=correlation_id,
         causation_id=correlation_id,
-        ordering_key="vexa-transcription",
+        ordering_key="service:vexa-transcription",
     )
     
     subject = envelope["subject"]
